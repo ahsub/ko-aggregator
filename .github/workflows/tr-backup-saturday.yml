@@ -1,4 +1,14 @@
-# Workflow-Version: v1.0 (11.09.2026, Axel + Claude)
+# Workflow-Version: v1.1 (01.12.2026, Claude + Axel, Review ChatGPT ausstehend)
+#
+# v1.1: Lauf #11 vom 28.11.2026 scheiterte wie market-aggregator #403 am
+#     Commit von backups/tr_backup_latest.json (GH001, > 100 MiB). Das Backup
+#     wird jetzt per archive_tr_backup.sh (gz + Metadaten aus tr_backup.py
+#     v1.2) im privaten Repo ahsub/uiq-archive abgelegt; die Datei wird nicht
+#     mehr oeffentlich committet und einmalig per `git rm --cached` aus dem
+#     Repo-Stand entfernt (Historie unveraendert). Deploy Key: Secret
+#     ARCHIVE_DEPLOY_KEY (Repository-Secret, wie im Snapshot-Schritt von
+#     market-aggregator.yml).
+# v1.0 (11.09.2026, Axel + Claude)
 #
 # Hintergrund: market-aggregator.yml lief bis v1.1 auch samstags (Lauf 1,
 # wegen Xetra-Bezug), wodurch tr_backup.py — das intern nur an Samstagen
@@ -17,7 +27,7 @@
 name: TR-Backup (Samstag)
 
 permissions:
-  contents: write   # committet backups/tr_backup_latest.json (RUNBOOK §7.3)
+  contents: write   # v1.1: nur noch fuer das einmalige Entfernen von backups/tr_backup_latest.json aus dem Repo-Stand
 
 on:
   schedule:
@@ -56,10 +66,19 @@ jobs:
           TR_BACKUP_FORCE:  '1'
         run: python tr_backup.py
 
-      - name: Archive committen (tr-Backup)
+      - name: TR-Backup ins private Archiv (uiq-archive)
+        # NEU v1.1 (01.12.2026), s. Kopf. Fehler -> Step rot.
+        if: always()
+        env:
+          ARCHIVE_DEPLOY_KEY: ${{ secrets.ARCHIVE_DEPLOY_KEY }}
+        run: bash archive_tr_backup.sh
+
+      - name: tr_backup_latest.json aus dem oeffentlichen Repo-Stand entfernen
+        # v1.1: einmalig und danach idempotent (kein Commit, wenn die Datei
+        # bereits entfernt ist). Datei bleibt auf dem Runner, Historie unberuehrt.
         if: always()
         run: |
           git config user.name "uiq-nightly"
           git config user.email "actions@users.noreply.github.com"
-          [ -f backups/tr_backup_latest.json ] && git add backups/tr_backup_latest.json || true
-          git diff --cached --quiet || (git pull --rebase --autostash && git commit -m "archive: tr-Backup (Samstag) $(date -u +%F)" && git push)
+          git rm -q --cached --ignore-unmatch backups/tr_backup_latest.json
+          git diff --cached --quiet || (git pull --rebase --autostash && git commit -m "archive: tr-Backup nur noch privat (uiq-archive) $(date -u +%F)" && git push)

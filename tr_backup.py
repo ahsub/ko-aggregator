@@ -2,25 +2,117 @@
 """
 UIQ Track-Record-Backup (RUNBOOK §7.3)
 =======================================
-Version 1.1 (05.08.2026)
+Version 1.2 (01.12.2026)
 
 Exportiert alle tr:*, market:*, fin:*-Keys aus Cloudflare KV nach backups/tr_backup_latest.json.
 Die tr:*- und fin:*-Keys sind nicht regenerierbare Daten des Systems
 (Track Record + Russell3000-Fundamentals = kommerzielles Kernasset) — dieses Script ist die Versicherung.
 
 Läuft im Nachtlauf-Workflow, aktiv nur samstags (UTC) oder mit
-TR_BACKUP_FORCE=1. Der Workflow committet die Datei anschließend ins Repo:
-Die Git-History IST das Backup-Archiv (jede Woche ein Stand, für immer).
+TR_BACKUP_FORCE=1.
 
-Fehlerphilosophie: Dieses Script bricht den Workflow nie (Exit 0 auch bei
-Fehlern) — ein misslungenes Backup ist ein Log-Warnhinweis, kein Lauf-Killer.
+CHANGELOG
+v1.2 (01.12.2026, Claude + Axel, Review ChatGPT ausstehend):
+    Anlass (belegt): Lauf #403 und TR-Backup (Samstag) #11 vom 28.11.2026
+    scheiterten im Commit-Schritt mit "GH001: Large files detected" —
+    backups/tr_backup_latest.json hatte die GitHub-Dateigrenze von 100 MiB
+    ueberschritten (21.11.: 104,7 MB, Wachstum ca. 6,6 MB/Woche). Das Backup
+    vom 28.11. ging dadurch verloren.
+    Aenderungen:
+    (1) Das JSON wird UNVERAENDERT wie bisher erzeugt (gleicher json.dump-Aufruf,
+        gleiche Struktur, gleicher Pfad backups/tr_backup_latest.json). Diese
+        Datei wird nicht mehr ins oeffentliche Repo committet.
+    (2) NEU: verlustfreie gzip-Kopie backups/tr_backup_<STAMP>.json.gz
+        (deterministisch: Level 9, mtime=0, ohne Dateinamen im Header) plus
+        Metadaten backups/tr_backup_<STAMP>.meta.json mit SHA-256 und Groesse
+        des UNKOMPRIMIERTEN Originals und der gz-Datei. STAMP = Exportzeitpunkt
+        (UTC, YYYY-MM-DDTHHMMSSZ) -> eindeutige Dateinamen.
+    (3) NEU: Selbstpruefung vor dem Schreiben der Metadaten: gz wird
+        dekomprimiert und byte-weise per SHA-256 gegen das Original geprueft.
+    (4) Fehlerphilosophie geaendert: Ist ein Backup faellig (Samstag UTC oder
+        TR_BACKUP_FORCE=1) und scheitert es, endet das Script mit Exit 1 statt
+        still mit Exit 0. Der Workflow-Schritt wird rot; die nachfolgenden
+        Schritte laufen wegen if: always() weiter. Nicht faellig -> Exit 0 wie
+        bisher. Teilweise fehlgeschlagene Keys (failedKeys) bleiben eine
+        Warnung (unveraendert).
+    Die Ablage im privaten Repo ahsub/uiq-archive uebernimmt
+    archive_tr_backup.sh (eigener Workflow-Schritt).
+v1.1 (05.08.2026): market:*- und fin:*-Prefixe ergaenzt.
 """
 
 import os
 import sys
 import json
+import gzip
+import shutil
+import hashlib
 import requests
 from datetime import datetime, timezone
+
+GZ_LEVEL = 9
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sha256_gunzip(path):
+    h = hashlib.sha256()
+    n = 0
+    with gzip.open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+            n += len(chunk)
+    return h.hexdigest(), n
+
+
+def write_compressed_copy(json_path, now, key_count, failed_count, out_dir="backups"):
+    """Erzeugt gz-Kopie + Metadaten und prueft die Byte-Identitaet.
+    Gibt den Pfad der Metadaten-Datei zurueck; wirft RuntimeError bei Abweichung."""
+    stamp = now.strftime("%Y-%m-%dT%H%M%SZ")
+    gz_path = os.path.join(out_dir, f"tr_backup_{stamp}.json.gz")
+    meta_path = os.path.join(out_dir, f"tr_backup_{stamp}.meta.json")
+
+    json_sha = _sha256_file(json_path)
+    json_bytes = os.path.getsize(json_path)
+
+    with open(json_path, "rb") as src, open(gz_path, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", compresslevel=GZ_LEVEL,
+                           fileobj=raw, mtime=0) as gz:
+            shutil.copyfileobj(src, gz, 1 << 20)
+
+    check_sha, check_bytes = _sha256_gunzip(gz_path)
+    if check_sha != json_sha or check_bytes != json_bytes:
+        os.remove(gz_path)
+        raise RuntimeError(
+            f"Selbstpruefung fehlgeschlagen: dekomprimiert {check_sha[:16]}/{check_bytes} B "
+            f"statt {json_sha[:16]}/{json_bytes} B")
+
+    meta = {
+        "schema": 1,
+        "exported": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "json_name": f"tr_backup_{stamp}.json",
+        "json_sha256": json_sha,
+        "json_bytes": json_bytes,
+        "gz_name": os.path.basename(gz_path),
+        "gz_sha256": _sha256_file(gz_path),
+        "gz_bytes": os.path.getsize(gz_path),
+        "gz_level": GZ_LEVEL,
+        "keyCount": key_count,
+        "failedKeyCount": failed_count,
+        "github_run_id": os.environ.get("GITHUB_RUN_ID"),
+        "github_run_number": os.environ.get("GITHUB_RUN_NUMBER"),
+        "github_workflow": os.environ.get("GITHUB_WORKFLOW"),
+        "tr_backup_version": "1.2",
+    }
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    return meta_path, meta
 
 
 def main():
@@ -33,8 +125,8 @@ def main():
     tok = os.environ.get("CF_API_TOKEN")
     ns  = os.environ.get("CF_KV_NS_ID")
     if not all([acc, tok, ns]):
-        print("[TR-BACKUP] ⚠ CF-Credentials fehlen — übersprungen.")
-        return 0
+        print("::error::[TR-BACKUP] CF-Credentials fehlen — faelliges Backup nicht moeglich.")
+        return 1
 
     base = f"https://api.cloudflare.com/client/v4/accounts/{acc}/storage/kv/namespaces/{ns}"
     hdr  = {"Authorization": f"Bearer {tok}"}
@@ -58,8 +150,8 @@ def main():
             all_keys.extend(keys)
 
         if not all_keys:
-            print("[TR-BACKUP] Keine tr:*- oder market:*-Keys vorhanden — nichts zu sichern.")
-            return 0
+            print("::error::[TR-BACKUP] Keine tr:*-, market:*- oder fin:*-Keys gelistet — faelliges Backup leer.")
+            return 1
 
         # 2) Werte holen
         data, failed = {}, []
@@ -73,7 +165,7 @@ def main():
             else:
                 failed.append(k)
 
-        # 3) Schreiben
+        # 3) Schreiben (Inhalt und Format unveraendert gegenueber v1.1)
         os.makedirs("backups", exist_ok=True)
         mkt_keys_found = [k for k in data if k.startswith('market')]
         out = {"exported": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -91,8 +183,16 @@ def main():
               + (f" | ⚠ {len(failed)} fehlgeschlagen: {failed[:5]}" if failed else "")
               + f" | market-* Keys: {len(mkt_keys)}"
               + f" | fin:* Keys: {len(fin_keys)} (Shards: {fin_shards})")
+
+        # 4) NEU v1.2: verlustfreie gz-Kopie + Metadaten, Byte-Identitaet geprueft
+        meta_path, meta = write_compressed_copy(
+            "backups/tr_backup_latest.json", now, len(data), len(failed))
+        print(f"[TR-BACKUP] ✅ gz-Kopie geprueft: {meta['gz_name']} "
+              f"({meta['gz_bytes']/1e6:.2f} MB, Original {meta['json_bytes']/1e6:.2f} MB, "
+              f"SHA-256 Original {meta['json_sha256']})")
     except Exception as e:
-        print(f"[TR-BACKUP] ⚠ Fehler (nicht kritisch): {e}")
+        print(f"::error::[TR-BACKUP] Faelliges Backup fehlgeschlagen: {e}")
+        return 1
     return 0
 
 
