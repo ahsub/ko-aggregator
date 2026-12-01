@@ -1,7 +1,20 @@
 #!/usr/bin/env bash
 # archive_tr_backup.sh — TR-Backup ins private Repo ahsub/uiq-archive
 # =====================================================================
-# Version 1.0 (01.12.2026, Claude + Axel, Review ChatGPT ausstehend)
+# Version 1.0.1 (01.12.2026, Claude + Axel; Review ChatGPT 01.12.2026 umgesetzt)
+#
+# v1.0.1: Eindeutiger Status fuer den Workflow ueber $GITHUB_OUTPUT:
+#   archived=true   vollstaendiges Paar (gz + meta) archiviert oder bereits
+#                   unveraendert in uiq-archive vorhanden -> erst DANN darf
+#                   backups/tr_backup_latest.json oeffentlich entfernt werden
+#   archived=false  heute nicht faellig (BACKUP_DUE=false, keine gz-Datei)
+#   (unbelegt)      bei jedem Fehler (Exit 1) — im Workflow nie 'true'
+# Eingabe BACKUP_DUE (= steps.<tr_backup>.outputs.due):
+#   true   + keine gz-Datei  -> Exit 1 (Erzeugung gescheitert, kein
+#                               vorgetaeuschter Erfolg)
+#   false  + keine gz-Datei  -> Exit 0, archived=false (heute nicht faellig)
+#   leer   + keine gz-Datei  -> Exit 1 (Status von tr_backup.py unbekannt)
+#   gz-Datei vorhanden       -> wird archiviert, unabhaengig von BACKUP_DUE
 #
 # Aufgerufen von market-aggregator.yml (v1.8) und tr-backup-saturday.yml
 # (v1.1) direkt nach tr_backup.py. Ersetzt den bisherigen Commit von
@@ -34,10 +47,29 @@ ARCHIVE_URL="${ARCHIVE_URL:-git@github.com:ahsub/uiq-archive.git}"
 DEST_DIR="backups/tr"
 MAX_GZ_BYTES="${MAX_GZ_BYTES:-95000000}"  # per Env nur fuer Tests ueberschreibbar
 
+set_archived() {
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "archived=$1" >> "$GITHUB_OUTPUT"
+  fi
+  echo "Status: archived=$1"
+}
+# archived wird je Lauf genau einmal gesetzt. Bei Abbruch (Exit != 0) bleibt
+# der Output unbelegt; im Workflow ist ein fehlender Wert nicht 'true'.
+
 gzs=(backups/tr_backup_*.json.gz)
 if [ ${#gzs[@]} -eq 0 ]; then
-  echo "Kein TR-Backup unter backups/ — nichts zu archivieren (Backup heute nicht faellig oder tr_backup.py-Schritt pruefen)."
-  exit 0
+  case "${BACKUP_DUE:-}" in
+    false)
+      echo "Kein TR-Backup faellig — nichts zu archivieren."
+      set_archived false
+      exit 0 ;;
+    true)
+      echo "::error::TR-Backup war faellig, aber unter backups/ liegt keine gz-Datei — Erzeugung (tr_backup.py) gescheitert"
+      exit 1 ;;
+    *)
+      echo "::error::Keine gz-Datei und kein Faelligkeitsstatus von tr_backup.py (BACKUP_DUE leer) — Zustand unklar, keine Archivierung bestaetigt"
+      exit 1 ;;
+  esac
 fi
 
 # --- 1./2./3. Vorpruefung aller Dateien, bevor irgendetwas hochgeladen wird ---
@@ -174,3 +206,4 @@ if [ "$rc" -ne 0 ]; then
   echo "::error::TR-Backup NICHT in uiq-archive abgelegt (rc=$rc). Die Dateien liegen nur auf diesem Runner."
   exit 1
 fi
+set_archived true

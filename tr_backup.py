@@ -2,7 +2,7 @@
 """
 UIQ Track-Record-Backup (RUNBOOK §7.3)
 =======================================
-Version 1.2 (01.12.2026)
+Version 1.2.1 (01.12.2026)
 
 Exportiert alle tr:*, market:*, fin:*-Keys aus Cloudflare KV nach backups/tr_backup_latest.json.
 Die tr:*- und fin:*-Keys sind nicht regenerierbare Daten des Systems
@@ -12,6 +12,14 @@ Läuft im Nachtlauf-Workflow, aktiv nur samstags (UTC) oder mit
 TR_BACKUP_FORCE=1.
 
 CHANGELOG
+v1.2.1 (01.12.2026, Review ChatGPT vom 01.12.2026 umgesetzt):
+    (a) Schreibt den Status fuer den Workflow nach $GITHUB_OUTPUT:
+        due=true|false (sofort nach dem Faelligkeits-Check) und
+        ok=true|false (am Ende). Der Archiv-Schritt erkennt daran, ob ein
+        fehlendes gz "nicht faellig" oder "Erzeugung gescheitert" bedeutet.
+    (b) gz- und Metadaten-Datei werden exklusiv angelegt (Modus "x"):
+        existiert der sekundengenaue Dateiname bereits, bricht das Script
+        ab statt zu ueberschreiben.
 v1.2 (01.12.2026, Claude + Axel, Review ChatGPT ausstehend):
     Anlass (belegt): Lauf #403 und TR-Backup (Samstag) #11 vom 28.11.2026
     scheiterten im Commit-Schritt mit "GH001: Large files detected" —
@@ -52,6 +60,14 @@ from datetime import datetime, timezone
 GZ_LEVEL = 9
 
 
+def _gh_output(name, value):
+    """Status fuer nachfolgende Workflow-Schritte (steps.<id>.outputs.<name>)."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{name}={value}\n")
+
+
 def _sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -80,7 +96,8 @@ def write_compressed_copy(json_path, now, key_count, failed_count, out_dir="back
     json_sha = _sha256_file(json_path)
     json_bytes = os.path.getsize(json_path)
 
-    with open(json_path, "rb") as src, open(gz_path, "wb") as raw:
+    # exklusiv anlegen: vorhandene Datei gleichen Namens wird nie ueberschrieben
+    with open(json_path, "rb") as src, open(gz_path, "xb") as raw:
         with gzip.GzipFile(filename="", mode="wb", compresslevel=GZ_LEVEL,
                            fileobj=raw, mtime=0) as gz:
             shutil.copyfileobj(src, gz, 1 << 20)
@@ -107,9 +124,9 @@ def write_compressed_copy(json_path, now, key_count, failed_count, out_dir="back
         "github_run_id": os.environ.get("GITHUB_RUN_ID"),
         "github_run_number": os.environ.get("GITHUB_RUN_NUMBER"),
         "github_workflow": os.environ.get("GITHUB_WORKFLOW"),
-        "tr_backup_version": "1.2",
+        "tr_backup_version": "1.2.1",
     }
-    with open(meta_path, "w", encoding="utf-8") as f:
+    with open(meta_path, "x", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
         f.write("\n")
     return meta_path, meta
@@ -118,8 +135,17 @@ def write_compressed_copy(json_path, now, key_count, failed_count, out_dir="back
 def main():
     now = datetime.now(timezone.utc)
     if now.isoweekday() != 6 and os.environ.get("TR_BACKUP_FORCE") != "1":
+        _gh_output("due", "false")
+        _gh_output("ok", "true")
         print(f"[TR-BACKUP] {now.strftime('%A')} — Backup läuft nur samstags, übersprungen.")
         return 0
+    _gh_output("due", "true")
+    rc = _run_backup(now)
+    _gh_output("ok", "true" if rc == 0 else "false")
+    return rc
+
+
+def _run_backup(now):
 
     acc = os.environ.get("CF_ACCOUNT_ID")
     tok = os.environ.get("CF_API_TOKEN")

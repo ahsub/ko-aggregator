@@ -1,6 +1,14 @@
-# Workflow-Version: v1.8 (vorheriger, unversionierter Stand = implizit v1.0)
+# Workflow-Version: v1.8.1 (vorheriger, unversionierter Stand = implizit v1.0)
 #
 # CHANGELOG (neueste zuerst):
+# v1.8.1 (01.12.2026, Review ChatGPT vom 01.12.2026, Merge-Blocker behoben):
+#     backups/tr_backup_latest.json wird nur noch dann aus dem oeffentlichen
+#     Repo-Stand entfernt, wenn der Archiv-Schritt archived=true meldet
+#     (private Ablage nachweislich erfolgreich). Steps tragen dafuer ids
+#     (tr_backup, archive_tr); archive_tr_backup.sh erhaelt BACKUP_DUE aus
+#     steps.tr_backup.outputs.due. Breadth/IV/Fundamentals bleiben unabhaengig
+#     davon commitbar; schlaegt die private Ablage fehl, bleibt die oeffentliche
+#     Datei unveraendert stehen (sie wird weder entfernt noch aktualisiert).
 # v1.8 (01.12.2026, Claude + Axel, Review ChatGPT ausstehend): TR-Backup nur
 #     noch PRIVAT archivieren. Root Cause (belegt, Log Lauf #403 vom
 #     28.11.2026, Step "Archive committen"): "remote: error: GH001: Large files
@@ -352,6 +360,7 @@ jobs:
           echo "Exit Code: $?"
 
       - name: Track-Record Backup (nur samstags aktiv, ODER force_backup)
+        id: tr_backup
         # Seit v1.2 (11.09.2026): dieser Workflow laeuft nur noch Mo-Fr, der
         # interne Samstag-Guard in tr_backup.py (isoweekday()==6) greift hier
         # also im Regelfall NIE mehr — das woechentliche Backup kommt seither
@@ -370,10 +379,13 @@ jobs:
       - name: TR-Backup ins private Archiv (uiq-archive)
         # NEU v1.8 (01.12.2026): ersetzt den oeffentlichen Commit von
         # backups/tr_backup_latest.json (100-MiB-Grenze, GH001 am 28.11.2026).
-        # Ohne faelliges Backup (keine gz-Datei) endet das Skript mit Exit 0.
+        # v1.8.1: Output archived=true nur bei nachgewiesener Ablage; nicht
+        # faellig -> archived=false; faellig ohne gz-Datei -> Step rot.
+        id: archive_tr
         if: always()
         env:
           ARCHIVE_DEPLOY_KEY: ${{ secrets.ARCHIVE_DEPLOY_KEY }}
+          BACKUP_DUE: ${{ steps.tr_backup.outputs.due }}
         run: bash archive_tr_backup.sh
 
       - name: Snapshot ins private Archiv (uiq-archive)
@@ -459,13 +471,20 @@ jobs:
 
       - name: Archive committen (FIN-/IV-/Breadth-Archiv; tr-Backup und Snapshots nur privat)
         if: always()
+        env:
+          TR_ARCHIVED: ${{ steps.archive_tr.outputs.archived }}
         run: |
           git config user.name "uiq-nightly"
           git config user.email "actions@users.noreply.github.com"
           # v1.8 (01.12.2026): TR-Backup nicht mehr oeffentlich committen (s. Step
-          # "TR-Backup ins private Archiv"). Einmalig und danach idempotent aus dem
-          # Repo-Stand entfernen; Datei bleibt auf dem Runner, Historie unberuehrt.
-          git rm -q --cached --ignore-unmatch backups/tr_backup_latest.json
+          # "TR-Backup ins private Archiv"). Datei bleibt auf dem Runner, Historie
+          # unberuehrt. v1.8.1: Entfernen aus dem Repo-Stand NUR, wenn die private
+          # Ablage nachweislich erfolgreich war (archived=true); idempotent.
+          if [ "$TR_ARCHIVED" = "true" ]; then
+            git rm -q --cached --ignore-unmatch backups/tr_backup_latest.json
+          else
+            echo "TR-Backup nicht privat bestaetigt (archived='$TR_ARCHIVED') - backups/tr_backup_latest.json bleibt im Repo-Stand unveraendert"
+          fi
           [ -d data/fundamentals ] && git add data/fundamentals || true
           [ -d data/iv_history ] && git add data/iv_history || true
           [ -d data/breadth_history ] && git add data/breadth_history || true

@@ -1,5 +1,9 @@
-# Workflow-Version: v1.1 (01.12.2026, Claude + Axel, Review ChatGPT ausstehend)
+# Workflow-Version: v1.1.1 (01.12.2026, Claude + Axel)
 #
+# v1.1.1 (Review ChatGPT 01.12.2026, Merge-Blocker behoben): Entfernen von
+#     backups/tr_backup_latest.json nur noch bei archived=true aus dem
+#     Archiv-Schritt; Step-ids tr_backup/archive_tr; BACKUP_DUE wird an
+#     archive_tr_backup.sh uebergeben.
 # v1.1: Lauf #11 vom 28.11.2026 scheiterte wie market-aggregator #403 am
 #     Commit von backups/tr_backup_latest.json (GH001, > 100 MiB). Das Backup
 #     wird jetzt per archive_tr_backup.sh (gz + Metadaten aus tr_backup.py
@@ -54,6 +58,7 @@ jobs:
         run: pip install requests
 
       - name: Track-Record Backup
+        id: tr_backup
         # TR_BACKUP_FORCE=1: dieser Workflow existiert ausschliesslich fuer
         # den Samstags-Fall — der interne isoweekday()==6-Guard in
         # tr_backup.py wuerde zwar an einem echten Samstag ohnehin greifen,
@@ -68,15 +73,18 @@ jobs:
 
       - name: TR-Backup ins private Archiv (uiq-archive)
         # NEU v1.1 (01.12.2026), s. Kopf. Fehler -> Step rot.
+        id: archive_tr
         if: always()
         env:
           ARCHIVE_DEPLOY_KEY: ${{ secrets.ARCHIVE_DEPLOY_KEY }}
+          BACKUP_DUE: ${{ steps.tr_backup.outputs.due }}
         run: bash archive_tr_backup.sh
 
       - name: tr_backup_latest.json aus dem oeffentlichen Repo-Stand entfernen
         # v1.1: einmalig und danach idempotent (kein Commit, wenn die Datei
         # bereits entfernt ist). Datei bleibt auf dem Runner, Historie unberuehrt.
-        if: always()
+        # v1.1.1: NUR wenn die private Ablage nachweislich erfolgreich war.
+        if: always() && steps.archive_tr.outputs.archived == 'true'
         run: |
           git config user.name "uiq-nightly"
           git config user.email "actions@users.noreply.github.com"
