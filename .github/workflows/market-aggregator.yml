@@ -234,7 +234,42 @@ on:
           - 'true'
 
 jobs:
+  # SUITE №85 Sofortmaßnahme (03.12.2026, Prüfstand): Session-Schranke NUR
+  # fuer zeitgesteuerte Laeufe. Der GitHub-Zeitplan ('00 22 * * 1-5') startet
+  # zunehmend verspaetet (Okt. 2–5 h, Ende Nov. 6–8 h, 01./02.12. 12,5 h und
+  # 19,3 h). Ein verspaeteter Lauf innerhalb der US-Sitzung erzeugte am
+  # 02.12.2026 Digest und Track-Record-Snapshot auf Intraday-Basis (№85).
+  # Regel: Ein Lauf mit event=schedule, der Mo–Fr zwischen 13:00 und 21:30 UTC
+  # startet, fuehrt den Job `aggregate` NICHT aus (Status "skipped"). Das
+  # Fenster deckt die US-Sitzung ganzjaehrig ab (Sommerzeit 13:30–20:00,
+  # Winterzeit 14:30–21:00 UTC) inkl. Puffer. workflow_dispatch (Watchdog
+  # 04:15 UTC, manuelle Laeufe) ist nicht betroffen. Die vollstaendige
+  # Umsetzung von №85 (Schranke im Generator/Aggregator, einziger Ausloeser)
+  # bleibt ein eigener Schritt.
+  session-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      ok: ${{ steps.gate.outputs.ok }}
+    steps:
+      - name: Session-Schranke fuer zeitgesteuerte Laeufe (SUITE №85)
+        id: gate
+        run: |
+          ok=true
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            dow=$(date -u +%u)          # 1=Mo … 7=So
+            hm=$((10#$(date -u +%H) * 60 + 10#$(date -u +%M)))
+            if [ "$dow" -le 5 ] && [ "$hm" -ge 780 ] && [ "$hm" -le 1290 ]; then
+              ok=false
+              echo "::warning::Zeitgesteuerter Lauf startet $(date -u +%FT%TZ) innerhalb des US-Sitzungsfensters (Mo–Fr 13:00–21:30 UTC) – Lauf wird uebersprungen (SUITE №85)."
+            fi
+          fi
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          echo "Session-Schranke: event=${{ github.event_name }} start=$(date -u +%FT%TZ) ok=$ok"
+
   aggregate:
+    needs: session-gate
+    if: needs.session-gate.outputs.ok == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
