@@ -246,6 +246,14 @@ jobs:
   # 04:15 UTC, manuelle Laeufe) ist nicht betroffen. Die vollstaendige
   # Umsetzung von №85 (Schranke im Generator/Aggregator, einziger Ausloeser)
   # bleibt ein eigener Schritt.
+  # GRENZEN (dokumentiert, Review 03.12.2026):
+  #   A) Kein Schutz gegen verspaetete oder sitzungsinterne workflow_dispatch-
+  #      Laeufe (z. B. Watchdog-Termin 13:45 UTC in der Sommerzeit).
+  #   B) Diese Schranke plant KEINEN Ersatzlauf. Dass ein uebersprungener Tag
+  #      am naechsten Morgen nachgeholt wird, haengt allein vom Watchdog
+  #      (ko-watchdog, Datums-Check, 04:15 UTC So–Fr laut Dashboard-Befund
+  #      04.10.2026) und dessen Verfuegbarkeit ab – externe Voraussetzung,
+  #      keine Garantie dieser Schranke.
   session-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 2
