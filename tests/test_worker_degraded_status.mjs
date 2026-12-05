@@ -67,6 +67,17 @@ await t('unlesbarer Inhalt 500, kein Rohinhalt im Body', async () => {
   reset({ degraded_status: 'kein json {' });
   const r = await call('/public/degraded_status', { tok: 'static-token-abc' }); assert.equal(r.status, 500);
   assert.ok(!(await r.text()).includes('kein json')); });
+await t('KV-Ausnahme 500 mit festem Text, keine Ausnahme-Details', async () => {
+  reset({});
+  const savedGet = kv.get;
+  kv.get = async () => { throw new Error('KV backend 10.0.0.7 namespace ns-abc timeout'); };
+  try {
+    const r = await call('/public/degraded_status', { tok: 'static-token-abc' });
+    assert.equal(r.status, 500);
+    const body = await r.text();
+    assert.ok(!/10\.0\.0\.7|ns-abc|timeout|backend/.test(body), body);
+    assert.deepEqual(JSON.parse(body), { error: 'degraded_status nicht verfügbar' });
+  } finally { kv.get = savedGet; } });
 await t('Array statt Objekt 500', async () => {
   reset({ degraded_status: '[1,2]' });
   assert.equal((await call('/public/degraded_status', { tok: 'static-token-abc' })).status, 500); });

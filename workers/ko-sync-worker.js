@@ -6,7 +6,8 @@
 // Degraded-Objekt bei yfinance-Ausfall) mit derselben Bearer-Prüfung wie /public/digest
 // (STATIC_TOKEN oder OWNER_TOKEN). Ausgeliefert werden nur die Felder degraded,
 // reason, validPct, validCount, totalCount, detectedAt; kein Schreibzugriff, kein
-// Pfadparameter. Ohne gültigen Bearer 401, Key fehlt 404, unlesbarer Inhalt 500.
+// Pfadparameter. Ohne gültigen Bearer 401, Key fehlt 404, unlesbarer Inhalt oder
+// KV-Fehler 500 mit festem Text (keine Ausnahme-Details).
 // Bisher lief fetchDegradedStatus() in index.html mangels Route ins /sync-Token-Gate (401).
 // Alle übrigen Routen unverändert.
 //
@@ -397,8 +398,9 @@ export default {
         return new Response(JSON.stringify(out), {
           headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'private, max-age=300' }
         });
-      } catch(e) {
-        return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: cors });
+      } catch(_) {
+        // Fester Text: keine Details der KV-/Laufzeit-Ausnahme nach außen (uiq-public-auth R02-1).
+        return new Response(JSON.stringify({ error: 'degraded_status nicht verfügbar' }), { status: 500, headers: cors });
       }
     }
 
