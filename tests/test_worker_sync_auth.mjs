@@ -57,7 +57,8 @@ await check('leere bzw. ungültige Freigabeliste wird wie fehlende behandelt -> 
   assert.strictEqual(kv.ops.length, 0);
 });
 
-const env = () => ({ KO_SYNC_KV: makeKV(), SYNC_TOKEN_SHA256: ` ${sha(GOOD).toUpperCase()} , ${'0'.repeat(64)} ` });
+// Hash über das kleingeschriebene Token (kanonische Form, passend zum KV-Prefix)
+const env = () => ({ KO_SYNC_KV: makeKV(), SYNC_TOKEN_SHA256: ` ${sha(GOOD.toLowerCase()).toUpperCase()} , ${'0'.repeat(64)} ` });
 
 for (const [method, p, body] of [['GET', '/sync/status'], ['GET', '/sync/watchlist'], ['POST', '/sync/watchlist', { data: [1] }], ['DELETE', '/sync/all']]) {
   await check(`fremdes Token: ${method} ${p} -> 401, kein KV-Zugriff`, async () => {
@@ -87,6 +88,21 @@ await check('freigegebenes Token: DELETE /sync/all löscht nur eigene Schlüssel
   assert.strictEqual(d.status, 200);
   assert.ok(!e.KO_SYNC_KV.store.has(GOOD.toLowerCase() + ':watchlist'));
   assert.ok(e.KO_SYNC_KV.store.has(OTHER.toLowerCase() + ':watchlist'), 'fremde Daten unberührt');
+});
+
+await check('andere Schreibweise desselben Tokens: zugelassen, gleicher Namensraum wie bisher', async () => {
+  const e = env();
+  await worker.fetch(req('POST', '/sync/watchlist', GOOD, { data: ['AAA'] }), e);
+  const g = await worker.fetch(req('GET', '/sync/watchlist', GOOD.toUpperCase()), e);
+  assert.strictEqual(g.status, 200);
+  assert.deepStrictEqual((await g.json()).data, ['AAA']);
+});
+
+await check('Hash über die exakte (gemischte) Schreibweise wird nicht akzeptiert -> 503 bzw. 401', async () => {
+  const e = { KO_SYNC_KV: makeKV(), SYNC_TOKEN_SHA256: sha(GOOD) };
+  const r = await worker.fetch(req('GET', '/sync/status', GOOD), e);
+  assert.strictEqual(r.status, 401);
+  assert.strictEqual(e.KO_SYNC_KV.ops.length, 0);
 });
 
 await check('ohne Token weiterhin 401 NO_TOKEN', async () => {

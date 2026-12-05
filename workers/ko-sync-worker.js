@@ -4,8 +4,10 @@
 // X-UIQ-Token jetzt gegen eine serverseitige Freigabeliste. Bisher diente das Token nur
 // als Namensraum: Wer ein Token kannte (oder eines erfand), konnte die Daten darunter
 // lesen, überschreiben und mit DELETE /sync/all löschen. Neu: Secret SYNC_TOKEN_SHA256
-// (kommagetrennte SHA-256-Hexwerte der freigegebenen Tokens). Nicht gesetzt oder leer
-// -> 503 SYNC_NOT_CONFIGURED für alle /sync/*-Anfragen (fail-closed). Token nicht in der
+// (kommagetrennte SHA-256-Hexwerte der freigegebenen Tokens, jeweils über das klein-
+// geschriebene Token berechnet, passend zum KV-Prefix). Nicht gesetzt oder leer
+// -> 503 SYNC_NOT_CONFIGURED für alle /sync/*-Anfragen mit formal gültigem Token (fail-closed;
+// fehlendes Token bleibt 401 NO_TOKEN, ungültiges Format 400 INVALID_TOKEN). Token nicht in der
 // Liste -> 401 TOKEN_NOT_ALLOWED. KV-Schlüssel bleiben `{token}:{key}` (keine Migration).
 // /public/*, /owner/* und OPTIONS unverändert.
 //
@@ -415,7 +417,9 @@ export default {
         code:   'SYNC_NOT_CONFIGURED'
       }), { status: 503, headers: cors });
     }
-    if (!allowedHashes.has(await sha256Hex(token))) {
+    // Kanonische Form wie beim KV-Prefix: Kleinschreibung (Groß-/Kleinschreibung war
+    // schon bisher für den Namensraum ohne Bedeutung, s. pfx unten).
+    if (!allowedHashes.has(await sha256Hex(token.toLowerCase()))) {
       return new Response(JSON.stringify({
         error:  'UIQ-Sync-Token ist nicht freigegeben.',
         code:   'TOKEN_NOT_ALLOWED'
