@@ -7,6 +7,7 @@
 // Optional: WORKER_PATH=<Pfad> um eine andere Worker-Datei zu pruefen (z. B. Negativkontrolle).
 import fs from 'fs'; import os from 'os'; import path from 'path'; import { pathToFileURL } from 'url';
 import assert from 'assert';
+import { createHash } from 'crypto';
 const here = path.dirname(new URL(import.meta.url).pathname);
 const src = process.env.WORKER_PATH || path.join(here, '..', 'workers', 'ko-sync-worker.js');
 const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'w-')), 'worker.mjs');
@@ -106,7 +107,9 @@ await t('beide Routen: kein/falsches Token -> 401, kein Body mit ki_eic', async 
 await t('/sync/*: liefert ki_eic nicht aus Aggregator-Keys (options_watchlist/master_market_data nicht in Allowlist)', async () => {
   setStore(MASTER(), WATCH_OBJ());
   for (const k of ['options_watchlist', 'master_market_data']) {
-    const r = await worker.fetch(new Request('https://w.test/sync/' + k, { headers: { 'X-UIQ-Token': 'tester123' } }), env);
+    // v2.6: Token muss freigegeben sein, damit die Key-Allowlist (400) überhaupt erreicht wird
+    const syncEnv = { ...env, SYNC_TOKEN_SHA256: createHash('sha256').update('tester123').digest('hex') };
+    const r = await worker.fetch(new Request('https://w.test/sync/' + k, { headers: { 'X-UIQ-Token': 'tester123' } }), syncEnv);
     assert.equal(r.status, 400); assert.ok(!FORBIDDEN.test(await r.text()));
   }
 });

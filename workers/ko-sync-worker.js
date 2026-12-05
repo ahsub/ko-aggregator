@@ -1,4 +1,15 @@
-// ko-sync-worker.js v2.5
+// ko-sync-worker.js v2.6
+//
+// ÄNDERUNG v2.6 (05.12.2026, Claude + Axel, Aufgabe ko-sync-auth): /sync/* prüft das
+// X-UIQ-Token jetzt gegen eine serverseitige Freigabeliste. Bisher diente das Token nur
+// als Namensraum: Wer ein Token kannte (oder eines erfand), konnte die Daten darunter
+// lesen, überschreiben und mit DELETE /sync/all löschen. Neu: Secret SYNC_TOKEN_SHA256
+// (kommagetrennte SHA-256-Hexwerte der freigegebenen Tokens, jeweils über das klein-
+// geschriebene Token berechnet, passend zum KV-Prefix). Nicht gesetzt oder leer
+// -> 503 SYNC_NOT_CONFIGURED für alle /sync/*-Anfragen mit formal gültigem Token (fail-closed;
+// fehlendes Token bleibt 401 NO_TOKEN, ungültiges Format 400 INVALID_TOKEN). Token nicht in der
+// Liste -> 401 TOKEN_NOT_ALLOWED. KV-Schlüssel bleiben `{token}:{key}` (keine Migration).
+// /public/*, /owner/* und OPTIONS unverändert.
 //
 // ÄNDERUNG v2.5 (30.09.2026, Claude + Axel, SUITE №72 / Runmap 2 Nacht A, ADR-1):
 // DCE-Trennung. (1) sanitizeMasterMarketData() entfernt für Nicht-Owner zusätzlich
@@ -119,6 +130,20 @@ const TOKEN_MIN = 6;
 const TOKEN_MAX = 32;
 // Erlaubte Zeichen: alphanumerisch + Bindestrich + Unterstrich
 const TOKEN_RE  = /^[a-zA-Z0-9_\-]+$/;
+
+// v2.6: Freigabeliste für /sync/* aus dem Secret SYNC_TOKEN_SHA256 (kommagetrennt,
+// SHA-256 als 64-stelliges Hex, Groß-/Kleinschreibung egal, Leerzeichen erlaubt).
+function parseAllowedTokenHashes(raw) {
+  return new Set(String(raw || '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => /^[0-9a-f]{64}$/.test(h)));
+}
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 // ── Sanitize-Helfer (v2.1, 27.08.2026) — entfernen konkrete KI-Trade-Parameter
 // aus der Antwort für Nicht-Owner. ──────────────────────────────────────────
@@ -382,6 +407,23 @@ export default {
         hint:   `Token: ${TOKEN_MIN}-${TOKEN_MAX} Zeichen, nur a-z A-Z 0-9 _ -`,
         code:   'INVALID_TOKEN'
       }), { status: 400, headers: cors });
+    }
+
+    // v2.6: Token muss serverseitig freigegeben sein (fail-closed ohne Freigabeliste)
+    const allowedHashes = parseAllowedTokenHashes(env.SYNC_TOKEN_SHA256);
+    if (allowedHashes.size === 0) {
+      return new Response(JSON.stringify({
+        error:  'Cloud-Sync ist serverseitig nicht konfiguriert.',
+        code:   'SYNC_NOT_CONFIGURED'
+      }), { status: 503, headers: cors });
+    }
+    // Kanonische Form wie beim KV-Prefix: Kleinschreibung (Groß-/Kleinschreibung war
+    // schon bisher für den Namensraum ohne Bedeutung, s. pfx unten).
+    if (!allowedHashes.has(await sha256Hex(token.toLowerCase()))) {
+      return new Response(JSON.stringify({
+        error:  'UIQ-Sync-Token ist nicht freigegeben.',
+        code:   'TOKEN_NOT_ALLOWED'
+      }), { status: 401, headers: cors });
     }
 
     // Alle KV-Keys mit Token-Prefix isolieren
