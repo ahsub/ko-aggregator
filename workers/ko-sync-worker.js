@@ -1,4 +1,14 @@
-// ko-sync-worker.js v2.6
+// ko-sync-worker.js v2.7
+//
+// ÄNDERUNG v2.7 (05.12.2026, Claude + Axel, Aufgabe uiq-public-auth, Entscheidung E1-a):
+// NEU GET /public/degraded_status. Liest ausschließlich den festen KV-Key
+// `degraded_status` (vom Aggregator geschrieben: {"degraded": false} oder das
+// Degraded-Objekt bei yfinance-Ausfall) mit derselben Bearer-Prüfung wie /public/digest
+// (STATIC_TOKEN oder OWNER_TOKEN). Ausgeliefert werden nur die Felder degraded,
+// reason, validPct, validCount, totalCount, detectedAt; kein Schreibzugriff, kein
+// Pfadparameter. Ohne gültigen Bearer 401, Key fehlt 404, unlesbarer Inhalt 500.
+// Bisher lief fetchDegradedStatus() in index.html mangels Route ins /sync-Token-Gate (401).
+// Alle übrigen Routen unverändert.
 //
 // ÄNDERUNG v2.6 (05.12.2026, Claude + Axel, Aufgabe ko-sync-auth): /sync/* prüft das
 // X-UIQ-Token jetzt gegen eine serverseitige Freigabeliste. Bisher diente das Token nur
@@ -90,6 +100,7 @@
 //   GET  /public/daily_market_snapshot  → öffentlich (Bearer-Token)
 //   GET  /public/daily_market_snapshot_us → öffentlich (Bearer-Token)
 //   GET  /public/digest                 → öffentlich (Bearer-Token)
+//   GET  /public/degraded_status        → öffentlich (Bearer-Token), nur Felder aus DEGRADED_STATUS_FIELDS (v2.7)
 //   GET  /public/ai_output/:strategy    → öffentlich (Bearer-Token), nur die
 //                                          10 Equity-/KO-Strategien (NEU, v2.3)
 //   GET  /sync/status          → Status aller eigenen Keys
@@ -125,6 +136,10 @@ const AI_OUTPUT_STRATEGIES = new Set([
   'meanrev', 'breakdown', 'fading_short', 'dividend', 'value',
   'csp_wheel', 'atmna', 'weekly_income', 'cc', 'collar'
 ]);
+
+// NEU (v2.7): Felder, die /public/degraded_status ausliefert (Schema aus
+// market_aggregator.py). Weitere Felder im KV-Objekt werden nicht durchgereicht.
+const DEGRADED_STATUS_FIELDS = ['degraded', 'reason', 'validPct', 'validCount', 'totalCount', 'detectedAt'];
 
 const TOKEN_MIN = 6;
 const TOKEN_MAX = 32;
@@ -353,6 +368,33 @@ export default {
         if (!raw) return new Response(JSON.stringify({ ok: false, reason: 'not_yet_generated' }),
           { status: 404, headers: cors });
         return new Response(raw, {
+          headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'private, max-age=300' }
+        });
+      } catch(e) {
+        return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: cors });
+      }
+    }
+
+    // ── GET /public/degraded_status — Datenqualitäts-Status des Aggregators (v2.7) ──
+    // Fester KV-Key, keine Pfadparameter, nur lesend. Gleiche Auth wie /public/digest.
+    if (path === '/public/degraded_status' && request.method === 'GET') {
+      const { isValid } = checkPublicAuth();
+      if (!isValid) {
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: cors });
+      }
+      try {
+        const raw = await env.KO_SYNC_KV.get('degraded_status', { type: 'text' });
+        if (!raw) return new Response(JSON.stringify({ ok: false, reason: 'not_yet_generated' }),
+          { status: 404, headers: cors });
+        let src = null;
+        try { src = JSON.parse(raw); } catch (_) { src = null; }
+        if (!src || typeof src !== 'object' || Array.isArray(src)) {
+          // Fester Text: keinen Rohinhalt in die Fehlermeldung übernehmen.
+          return new Response(JSON.stringify({ error: 'degraded_status unlesbar' }), { status: 500, headers: cors });
+        }
+        const out = {};
+        for (const f of DEGRADED_STATUS_FIELDS) if (f in src) out[f] = src[f];
+        return new Response(JSON.stringify(out), {
           headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'private, max-age=300' }
         });
       } catch(e) {
