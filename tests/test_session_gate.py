@@ -10,6 +10,10 @@ Geprüft:
   - workflow_dispatch außerhalb (Watchdog 04:15 UTC, nach 21:30 UTC, Wochenende) -> ok=true.
   - schedule verhält sich wie vor der Änderung (Regression).
   - Fenstergrenzen 12:59 / 13:00 / 21:30 / 21:31 UTC.
+  - Soll "nach Sitzungsende" = nach Fensterende 21:30 UTC (Praezisierung nach
+    REVIEW-01): Dispatches zwischen NYSE-Schluss (20:00 Sommer / 21:00 Winter)
+    und 21:30 UTC bleiben gesperrt.
+  - Protokollzeile nennt das Ereignis aus EVENT_NAME.
   - andere Ereignisse sind nicht betroffen.
 
 Aufruf: pytest tests/test_session_gate.py -v
@@ -77,6 +81,12 @@ CASES = [
     ("workflow_dispatch", "2026-12-14T13:00:00Z", False),  # Grenze
     ("workflow_dispatch", "2026-12-14T21:30:00Z", False),  # Grenze
     ("workflow_dispatch", "2026-12-14T21:31:00Z", True),   # Grenze
+    # Zwischen NYSE-Schluss und Fensterende bewusst gesperrt (Praezisierung nach REVIEW-01):
+    ("workflow_dispatch", "2026-07-07T20:01:00Z", False),  # Sommer, 1 min nach Schluss 20:00 UTC
+    ("workflow_dispatch", "2026-07-07T21:00:00Z", False),  # Sommer, 1 h nach Schluss
+    ("workflow_dispatch", "2026-12-14T21:01:00Z", False),  # Winter, 1 min nach Schluss 21:00 UTC
+    ("workflow_dispatch", "2026-12-14T21:29:00Z", False),  # Winter, kurz vor Fensterende
+    ("workflow_dispatch", "2026-07-07T21:31:00Z", True),   # Sommer, erster freigegebener Zeitpunkt
     ("schedule", "2026-12-14T15:00:00Z", False),           # Regression
     ("schedule", "2026-12-14T22:00:00Z", True),            # Regression, planmäßig
     ("schedule", "2026-12-03T21:23:43Z", False),           # Regression, Lauf 47206150805
@@ -88,5 +98,6 @@ CASES = [
 def test_session_gate(event, now, want):
     ok, log = _run(event, now)
     assert ok is want, f"{event} {now}: ok={ok}, erwartet {want}\n{log}"
+    assert f"Session-Schranke: event={event} " in log
     if not want:
         assert "::warning::" in log and f"event={event}" in log

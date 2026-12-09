@@ -256,6 +256,15 @@ jobs:
   # auch nicht in der Winterzeit vor Sitzungsbeginn; Nachholweg bleibt
   # 04:15 UTC. Die Watchdog-Zeitplaene werden in einem eigenen Teil von
   # Phase 1 korrigiert.
+  # SOLL "NACH SITZUNGSENDE" (Praezisierung nach REVIEW-01 vom 09.12.2026):
+  # Gemeint ist das Ende des Schutzfensters um 21:30 UTC, nicht der
+  # tatsaechliche NYSE-Schluss (20:00 UTC Sommer, 21:00 UTC Winter). Das feste
+  # Fenster ist bewusst gewaehlt: gleiche Regel wie fuer schedule (Review
+  # 03.12.2026), Puffer fuer nachlaufende Schlusskurse beim Datenanbieter,
+  # keine Sommerzeit-/Feiertagslogik im Workflow. Dispatches zwischen
+  # NYSE-Schluss und 21:30 UTC werden daher ebenfalls uebersprungen.
+  # Unabhaengiger Backup-Weg: Workflow tr-backup-saturday.yml (Sa 00:00 UTC)
+  # ist von dieser Schranke nicht betroffen.
   # GRENZEN (dokumentiert, Review 03.12.2026; A geschlossen 09.12.2026):
   #   A) (geschlossen) Vorher kein Schutz gegen verspaetete oder
   #      sitzungsinterne workflow_dispatch-Laeufe.
@@ -287,7 +296,7 @@ jobs:
               ;;
           esac
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
-          echo "Session-Schranke: event=${{ github.event_name }} start=$(date -u +%FT%TZ) ok=$ok"
+          echo "Session-Schranke: event=$EVENT_NAME start=$(date -u +%FT%TZ) ok=$ok"
 
   aggregate:
     needs: session-gate
