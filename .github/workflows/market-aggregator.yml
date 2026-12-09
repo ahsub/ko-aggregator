@@ -263,8 +263,12 @@ jobs:
   # 03.12.2026), Puffer fuer nachlaufende Schlusskurse beim Datenanbieter,
   # keine Sommerzeit-/Feiertagslogik im Workflow. Dispatches zwischen
   # NYSE-Schluss und 21:30 UTC werden daher ebenfalls uebersprungen.
-  # Unabhaengiger Backup-Weg: Workflow tr-backup-saturday.yml (Sa 00:00 UTC)
-  # ist von dieser Schranke nicht betroffen.
+  # Backup: Nur der regulaere woechentliche Lauf tr-backup-saturday.yml
+  # (Sa 00:00 UTC, eigener Workflow) ist von dieser Schranke unabhaengig. Der
+  # manuelle Ad-hoc-Pfad force_backup=true in diesem Workflow (Schritt
+  # "Track-Record Backup" im Job aggregate) wird im Fenster mit dem ganzen
+  # Job uebersprungen; ein Ad-hoc-Backup ist nur ausserhalb des Fensters
+  # moeglich.
   # GRENZEN (dokumentiert, Review 03.12.2026; A geschlossen 09.12.2026):
   #   A) (geschlossen) Vorher kein Schutz gegen verspaetete oder
   #      sitzungsinterne workflow_dispatch-Laeufe.
