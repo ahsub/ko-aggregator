@@ -246,9 +246,32 @@ jobs:
   # 04:15 UTC, manuelle Laeufe) ist nicht betroffen. Die vollstaendige
   # Umsetzung von №85 (Schranke im Generator/Aggregator, einziger Ausloeser)
   # bleibt ein eigener Schritt.
-  # GRENZEN (dokumentiert, Review 03.12.2026):
-  #   A) Kein Schutz gegen verspaetete oder sitzungsinterne workflow_dispatch-
-  #      Laeufe (z. B. Watchdog-Termin 13:45 UTC in der Sommerzeit).
+  # ERWEITERUNG (09.12.2026, SUITE №85 Phase 1 Teil 1, uiq-tracker #21,
+  # Entscheidung Axel: Option A): Die Schranke gilt jetzt auch fuer
+  # event=workflow_dispatch (Watchdog und manuelle Laeufe), mit demselben
+  # Fenster. Damit ist Grenze A geschlossen. Keine Uebersteuerung: auch ein
+  # manueller Lauf mit force_regenerate/force_backup wird im Fenster
+  # uebersprungen; Korrekturlaeufe nach 21:30 UTC starten. Folge: Der
+  # Watchdog-Termin 13:45 UTC (Mo–Fr) fuehrt keinen Aggregator-Lauf mehr aus,
+  # auch nicht in der Winterzeit vor Sitzungsbeginn; Nachholweg bleibt
+  # 04:15 UTC. Die Watchdog-Zeitplaene werden in einem eigenen Teil von
+  # Phase 1 korrigiert.
+  # SOLL "NACH SITZUNGSENDE" (Praezisierung nach REVIEW-01 vom 09.12.2026):
+  # Gemeint ist das Ende des Schutzfensters um 21:30 UTC, nicht der
+  # tatsaechliche NYSE-Schluss (20:00 UTC Sommer, 21:00 UTC Winter). Das feste
+  # Fenster ist bewusst gewaehlt: gleiche Regel wie fuer schedule (Review
+  # 03.12.2026), Puffer fuer nachlaufende Schlusskurse beim Datenanbieter,
+  # keine Sommerzeit-/Feiertagslogik im Workflow. Dispatches zwischen
+  # NYSE-Schluss und 21:30 UTC werden daher ebenfalls uebersprungen.
+  # Backup: Nur der regulaere woechentliche Lauf tr-backup-saturday.yml
+  # (Sa 00:00 UTC, eigener Workflow) ist von dieser Schranke unabhaengig. Der
+  # manuelle Ad-hoc-Pfad force_backup=true in diesem Workflow (Schritt
+  # "Track-Record Backup" im Job aggregate) wird im Fenster mit dem ganzen
+  # Job uebersprungen; ein Ad-hoc-Backup ist nur ausserhalb des Fensters
+  # moeglich.
+  # GRENZEN (dokumentiert, Review 03.12.2026; A geschlossen 09.12.2026):
+  #   A) (geschlossen) Vorher kein Schutz gegen verspaetete oder
+  #      sitzungsinterne workflow_dispatch-Laeufe.
   #   B) Diese Schranke plant KEINEN Ersatzlauf. Dass ein uebersprungener Tag
   #      am naechsten Morgen nachgeholt wird, haengt allein vom Watchdog
   #      (ko-watchdog, Datums-Check, 04:15 UTC So–Fr laut Dashboard-Befund
@@ -260,20 +283,24 @@ jobs:
     outputs:
       ok: ${{ steps.gate.outputs.ok }}
     steps:
-      - name: Session-Schranke fuer zeitgesteuerte Laeufe (SUITE №85)
+      - name: Session-Schranke fuer zeitgesteuerte und per Dispatch gestartete Laeufe (SUITE №85)
         id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           ok=true
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            dow=$(date -u +%u)          # 1=Mo … 7=So
-            hm=$((10#$(date -u +%H) * 60 + 10#$(date -u +%M)))
-            if [ "$dow" -le 5 ] && [ "$hm" -ge 780 ] && [ "$hm" -le 1290 ]; then
-              ok=false
-              echo "::warning::Zeitgesteuerter Lauf startet $(date -u +%FT%TZ) innerhalb des US-Sitzungsfensters (Mo–Fr 13:00–21:30 UTC) – Lauf wird uebersprungen (SUITE №85)."
-            fi
-          fi
+          case "$EVENT_NAME" in
+            schedule|workflow_dispatch)
+              dow=$(date -u +%u)          # 1=Mo … 7=So
+              hm=$((10#$(date -u +%H) * 60 + 10#$(date -u +%M)))
+              if [ "$dow" -le 5 ] && [ "$hm" -ge 780 ] && [ "$hm" -le 1290 ]; then
+                ok=false
+                echo "::warning::Lauf (event=$EVENT_NAME) startet $(date -u +%FT%TZ) innerhalb des US-Sitzungsfensters (Mo–Fr 13:00–21:30 UTC) – Lauf wird uebersprungen (SUITE №85)."
+              fi
+              ;;
+          esac
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
-          echo "Session-Schranke: event=${{ github.event_name }} start=$(date -u +%FT%TZ) ok=$ok"
+          echo "Session-Schranke: event=$EVENT_NAME start=$(date -u +%FT%TZ) ok=$ok"
 
   aggregate:
     needs: session-gate
