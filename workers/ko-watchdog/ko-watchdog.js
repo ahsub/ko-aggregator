@@ -1,27 +1,43 @@
 /**
  * ko-watchdog — Cloudflare Worker
  * =====================================
- * Cron Trigger: 22:45 UTC Mo–Fr (nach GHA-Cron 22:00 UTC, EOD-Lauf)
+ * Stand: SUITE №85 Phase 1 Teil 2 (11.12.2026, nach REVIEW-02) — Frischeprüfung
+ * nach Referenz-Handelstag statt nach UTC-Kalendertag.
  *
- * Logik (FIX 09.09.2026 — Dual-Slot Freshness Check; VEREINFACHT 11.09.2026
- * — nur noch EIN Slot, seit market-aggregator.yml v1.2 auf einen einzigen
- * Nachbörsen-Lauf statt zwei Vor-Schluss-Läufe umgestellt hat):
- *   Der urspruenglich einfache Freshness-Check verglich nur das Datum von
- *   master_market_data gegen "heute" — das reichte fuer einen einzelnen
- *   Lauf/Tag nicht aus, um einen ausgefallenen Lauf zuverlaessig zu
- *   erkennen (unterschied nicht zwischen "gar kein Lauf heute" und
- *   "Lauf lief, aber vor der erwarteten Uhrzeit"). Der Slot-genaue Check
- *   (generated >= erwartete Cron-Uhrzeit, nicht nur "irgendwann heute")
- *   bleibt daher auch fuer den Single-Run-Fall bestehen — nur die
- *   RUN_SCHEDULES-Map hat jetzt nur noch einen Eintrag statt zwei.
+ * Logik:
+ *   1. Liest master_market_data aus KV und daraus das Objekt "meta" auf der
+ *      obersten Ebene (nur dieses wird geparst): meta.generated (ISO-Zeitstempel,
+ *      Format geprüft). meta.last_trading_day wird nur protokolliert.
+ *   2. Bestimmt den Referenz-Handelstag R für den Prüfzeitpunkt (UTC):
+ *        - Ab 21:30 UTC gilt der aktuelle UTC-Tag als Kandidat, vorher der
+ *          Vortag (21:30 UTC = Ende des Schutzfensters der Session-Schranke im
+ *          Workflow; erst danach darf ein Lauf die Daten des Tages liefern).
+ *        - Vom Kandidaten wird rückwärts bis zum nächsten NYSE-Handelstag
+ *          gegangen (Wochenende und US_HOLIDAYS ausgenommen).
+ *   3. Frisch, wenn meta.generated >= R T21:30:00Z: Der Master wurde nach Ende
+ *      der Sitzung von R erzeugt. "Frisch" heißt hier nur, dass der Lauf
+ *      stattgefunden hat (Aufgabe des Watchdogs: ausgefallene Läufe nachholen).
+ *      Ob die enthaltenen Marktdaten tatsächlich vom Referenztag stammen, prüft
+ *      der Watchdog nicht (Datenqualität: D26/D27, uiq-tracker #107).
+ *      meta.last_trading_day wird bewusst NICHT ausgewertet: Der Aggregator
+ *      setzt es aus dem letzten SPY-Tagesbalken, fällt bei einem Abruffehler
+ *      aber still auf das Kalenderdatum zurück (market_aggregator.py
+ *      get_last_trading_day()); ein solcher Wert würde je nach Vergleich
+ *      fälschlich bestätigen oder wiederholte Dispatches auslösen (REVIEW-01/02).
+ *      Auswertung erst nach einer Herkunftskennung im Aggregator
+ *      (uiq-tracker #107).
+ *   4. Frisch → nichts tun. Nicht frisch → workflow_dispatch.
  *
- *   1. Liest master_market_data aus KV → meta.generated (ISO-Timestamp)
- *   2. Bestimmt anhand von event.cron die erwartete Mindest-Uhrzeit
- *      (EOD-Lauf → heute 22:00 UTC)
- *   3. Prüft ob generated >= dieser Schwelle
- *   4. JA  → GHA hat diesen Lauf geliefert, nichts tun
- *   5. NEIN → GHA-Cron ausgefallen/verzögert, workflow_dispatch via
- *      GitHub API triggern
+ * Gilt für jeden Cron-Ausdruck gleich; der Cron-Ausdruck wird nur protokolliert.
+ * Hinweis Cloudflare-Cron: Wochentag 1 = Sonntag, 7 = Samstag (anders als
+ * GitHub Actions); "1-5" ist So–Do, "1-6" So–Fr.
+ * Die Zeitpläne selbst werden in einem eigenen Teil von Phase 1 korrigiert.
+ * Ein Dispatch während Mo–Fr 13:00–21:30 UTC wird vom Workflow (Session-
+ * Schranke, Phase 1 Teil 1) übersprungen.
+ *
+ * Vorher (bis Teil 2): Fallback "frisch, wenn generated am aktuellen UTC-Tag"
+ * für alle tatsächlich bereitgestellten Crons; ein Lauf vor 00:00 UTC löste am
+ * Folgetag um 04:15 UTC einen zweiten Lauf aus (UIQ-AUSLOESER-85 N4a, G1).
  *
  * Secrets (CF Worker Environment):
  *   KV_BINDING        — KV Namespace Binding (Name: "KV")
@@ -30,13 +46,28 @@
  *   GH_WORKFLOW       — "market-aggregator.yml"
  */
 
-// Ordnet den (seit 11.09.2026 einzigen) Watchdog-Cron-Ausdruck (aus
-// wrangler.toml) dem GHA-Aggregator-Lauf und dessen erwarteter Cron-Uhrzeit
-// (UTC) zu. Als Map belassen (statt einzelner Konstanten), damit ein
-// kuenftiger zweiter Slot ohne Strukturaenderung ergaenzt werden kann.
-const RUN_SCHEDULES = {
-  "45 22 * * 1-5": { label: "EOD-Lauf (Nachbörse)", thresholdHHMM: "22:00" }
-};
+// NYSE-Börsenfeiertage (ganztägig geschlossen), yyyy-mm-dd.
+// 2025–2027 wie axel-scanner v519.1 (uiq-tracker #91); 2028 ergänzt.
+// Quelle nyse.com/markets/hours-calendars, abgerufen 09.12. und 11.12.2026
+// (2028: Neujahr fällt auf Samstag und wird nicht nachgeholt).
+// Vor Ablauf von US_HOLIDAYS_VALID_THROUGH um das Folgejahr ergänzen. Danach
+// gilt jeder Werktag als Handelstag: An einem Feiertag kann ein zusätzlicher
+// Lauf ausgelöst werden (Track-Record-Snapshot wird dedupliziert, Laufkosten
+// fallen an); das Protokoll und /status warnen.
+const US_HOLIDAYS = [
+  "2025-01-01", "2025-01-20", "2025-02-17", "2025-04-18", "2025-05-26",
+  "2025-06-19", "2025-07-04", "2025-09-01", "2025-11-27", "2025-12-25",
+  "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+  "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+  "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
+  "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+  "2028-01-17", "2028-02-21", "2028-04-14", "2028-05-29", "2028-06-19",
+  "2028-07-04", "2028-09-04", "2028-11-23", "2028-12-25"
+];
+const US_HOLIDAYS_VALID_THROUGH = "2028-12-31";
+
+// Ende des Schutzfensters der Session-Schranke (market-aggregator.yml), UTC.
+const SESSION_CUTOFF_HHMM = "21:30";
 
 export default {
   // Cron-Handler
@@ -44,29 +75,24 @@ export default {
     ctx.waitUntil(runWatchdog(env, event.cron));
   },
 
-  // HTTP-Handler für manuelle Tests: GET /trigger oder GET /status
+  // HTTP-Handler: GET /status (nur lesend) oder GET /trigger
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (url.pathname === "/status") {
-      // Ohne Parameter: alter, einfacher "irgendwann heute"-Check (rein
-      // informativ, keine Entscheidungsgrundlage mehr für Dispatches).
-      // Optional ?slot=1, um den (seit 11.09.2026 einzigen) Tageslauf
-      // gezielt zu pruefen, wie der Cron es taete.
-      const slot = url.searchParams.get("slot");
-      const cronForSlot = slot === "1" ? "45 22 * * 1-5" : null;
-      const thresholdISO = cronForSlot ? buildThresholdISO(RUN_SCHEDULES[cronForSlot]) : null;
-      const result = await checkFreshness(env, thresholdISO);
+      // Gleiche Prüfung wie der Cron, ohne Dispatch.
+      const result = await checkFreshness(env, new Date());
       return Response.json(result);
     }
 
     if (url.pathname === "/trigger") {
       // Nur für manuelle Tests — erzwingt Dispatch unabhängig vom Freshness-Check
+      // (unverändert; nicht Gegenstand von Phase 1 Teil 2).
       const result = await dispatchGHA(env, "manual-test via /trigger");
       return Response.json(result);
     }
 
-    return new Response("ko-watchdog — GET /status[?slot=1] | /trigger", { status: 200 });
+    return new Response("ko-watchdog — GET /status | /trigger", { status: 200 });
   }
 };
 
@@ -75,48 +101,26 @@ export default {
 async function runWatchdog(env, cron) {
   const log = [];
   const now = new Date();
-  const todayUTC = toDateString(now);
-  const schedule = RUN_SCHEDULES[cron];
-
-  if (!schedule) {
-    // Unbekannter Cron-Ausdruck (z.B. nach künftiger wrangler.toml-Änderung,
-    // die hier nicht nachgezogen wurde) — Fallback auf den alten,
-    // einfachen Datums-Check statt stillschweigend nichts zu tun.
-    log.push(`[${now.toISOString()}] Watchdog gestartet — unbekannter Cron "${cron}", Fallback auf einfachen Datums-Check`);
-    try {
-      const freshness = await checkFreshness(env, null);
-      log.push(`KV generated: ${freshness.generated ?? "nicht lesbar"}`);
-      log.push(`Frisch (Datums-Check): ${freshness.isFresh}`);
-      if (!freshness.isFresh) {
-        const dispatch = await dispatchGHA(env, `watchdog-trigger unbekannter-cron ${todayUTC}`);
-        log.push(`Dispatch-Status: ${dispatch.status} — ${dispatch.message}`);
-      }
-    } catch (err) {
-      log.push(`FEHLER: ${err.message}`);
-    }
-    console.log(log.join("\n"));
-    return;
-  }
-
-  const thresholdISO = buildThresholdISO(schedule);
-  log.push(`[${now.toISOString()}] Watchdog gestartet — ${schedule.label}, erwartet generated >= ${thresholdISO}`);
+  log.push(`[${now.toISOString()}] Watchdog gestartet — Cron "${cron}", Prüfung nach Referenz-Handelstag`);
 
   try {
-    const freshness = await checkFreshness(env, thresholdISO);
-    log.push(`KV generated: ${freshness.generated ?? "nicht lesbar"}`);
-    log.push(`Frisch fuer ${schedule.label}: ${freshness.isFresh}`);
+    const f = await checkFreshness(env, now);
+    log.push(`Referenz-Handelstag: ${f.referenceDay} | erwartet generated >= ${f.requiredGenerated}` +
+             ` (last_trading_day nur informativ)`);
+    log.push(`KV generated: ${f.generated ?? "nicht lesbar"} | last_trading_day: ${f.lastTradingDay ?? "nicht vorhanden"}`);
+    if (f.holidayWarning) log.push(`WARNUNG: ${f.holidayWarning}`);
+    if (f.error) log.push(`Hinweis: ${f.error}`);
+    log.push(`Frisch: ${f.isFresh} (${f.reason})`);
 
-    if (freshness.isFresh) {
-      log.push("GHA hat diesen Lauf geliefert — kein Eingriff noetig.");
+    if (f.isFresh) {
+      log.push("Master nach Sitzungsende des Referenztags erzeugt — kein Eingriff noetig (Marktdatenstand nicht geprueft, s. uiq-tracker #107).");
       console.log(log.join("\n"));
       return;
     }
 
-    // Nicht frisch für DIESEN Lauf → Dispatch
-    log.push(`GHA-Cron fuer ${schedule.label} ausgefallen oder verzoegert — triggere workflow_dispatch.`);
-    const dispatch = await dispatchGHA(env, `watchdog-trigger ${schedule.label} ${todayUTC}`);
+    log.push("Kein Master nach Sitzungsende des Referenztags — triggere workflow_dispatch.");
+    const dispatch = await dispatchGHA(env, `watchdog-trigger referenztag ${f.referenceDay}`);
     log.push(`Dispatch-Status: ${dispatch.status} — ${dispatch.message}`);
-
   } catch (err) {
     log.push(`FEHLER: ${err.message}`);
   }
@@ -124,48 +128,132 @@ async function runWatchdog(env, cron) {
   console.log(log.join("\n"));
 }
 
+// ─── Referenz-Handelstag ──────────────────────────────────────────────────────
+
+function isTradingDayUTC(date) {
+  const day = date.getUTCDay(); // 0=So, 6=Sa
+  if (day === 0 || day === 6) return false;
+  return US_HOLIDAYS.indexOf(toDateString(date)) === -1;
+}
+
+// Letzter NYSE-Handelstag, dessen Daten zum Zeitpunkt `now` vorliegen müssen.
+function referenceTradingDay(now) {
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const hhmm = now.toISOString().slice(11, 16);
+  if (hhmm < SESSION_CUTOFF_HHMM) d.setUTCDate(d.getUTCDate() - 1);
+  for (let i = 0; i < 14 && !isTradingDayUTC(d); i++) d.setUTCDate(d.getUTCDate() - 1);
+  return toDateString(d);
+}
+
 // ─── Freshness-Check ──────────────────────────────────────────────────────────
 
-// thresholdISO: wenn gesetzt, muss `generated` >= thresholdISO sein (Slot-genauer
-// Check). Wenn null, greift der alte, grobe "irgendwann heute"-Check.
-async function checkFreshness(env, thresholdISO = null) {
-  const todayUTC = toDateString(new Date());
+async function checkFreshness(env, now) {
+  const referenceDay = referenceTradingDay(now);
+  const requiredGenerated = `${referenceDay}T${SESSION_CUTOFF_HHMM}:00Z`;
+  const holidayWarning = referenceDay > US_HOLIDAYS_VALID_THROUGH
+    ? `US_HOLIDAYS nur bis ${US_HOLIDAYS_VALID_THROUGH} gepflegt — Feiertage danach gelten als Handelstage`
+    : null;
+  const base = { referenceDay, requiredGenerated, holidayWarning, checkedAt: now.toISOString() };
 
   let raw;
   try {
     raw = await env.KV.get("master_market_data", { type: "text" });
   } catch (err) {
-    return { isFresh: false, generated: null, error: `KV-Lesefehler: ${err.message}` };
+    return { ...base, isFresh: false, generated: null, lastTradingDay: null,
+             reason: "KV nicht lesbar", error: `KV-Lesefehler: ${err.message}` };
   }
-
   if (!raw) {
-    return { isFresh: false, generated: null, error: "master_market_data nicht im KV" };
+    return { ...base, isFresh: false, generated: null, lastTradingDay: null,
+             reason: "master_market_data fehlt", error: "master_market_data nicht im KV" };
   }
 
-  let meta;
-  try {
-    // master_market_data ist ~1-2 MB — nur meta-Block parsen
-    // Suche "generated":"..." im JSON-String (schneller als vollständiges Parsen)
-    const match = raw.match(/"generated"\s*:\s*"([^"]+)"/);
-    if (!match) throw new Error("generated-Feld nicht gefunden");
-    meta = { generated: match[1] };
-  } catch (err) {
-    return { isFresh: false, generated: null, error: `Parse-Fehler: ${err.message}` };
+  // master_market_data ist mehrere MB — kein vollständiges Parsen. Gelesen
+  // wird nur das Objekt unter dem Schlüssel "meta" auf der obersten Ebene;
+  // gleichnamige Schlüssel in verschachtelten Objekten (z. B.
+  // schema.documentation.meta) werden nicht verwendet.
+  const meta = extractTopLevelMeta(raw);
+  if (!meta) {
+    return { ...base, isFresh: false, generated: null, lastTradingDay: null,
+             reason: "meta-Objekt auf oberster Ebene nicht gefunden", error: "Parse-Fehler: kein Top-Level-meta" };
+  }
+  const generated = typeof meta.generated === "string" ? meta.generated : null;
+  const lastTradingDay = "last_trading_day" in meta ? meta.last_trading_day : null;  // nur informativ
+
+  if (!generated || !isIsoUtc(generated)) {
+    return { ...base, isFresh: false, generated, lastTradingDay,
+             reason: "generated fehlt oder Format ungültig", error: "generated nicht im Format YYYY-MM-DDTHH:MM:SSZ" };
   }
 
-  // Datum aus ISO-Timestamp extrahieren (z.B. "2026-07-13T03:58:22Z" → "2026-07-13")
-  const generatedDate = meta.generated.slice(0, 10);
-
-  const isFresh = thresholdISO
-    ? meta.generated >= thresholdISO   // ISO-8601-Strings sind lexikografisch vergleichbar
-    : generatedDate === todayUTC;      // alter, slot-unabhaengiger Fallback
-
-  return { isFresh, generated: meta.generated, generatedDate, todayUTC, thresholdISO };
+  const isFresh = generated >= requiredGenerated;   // beide geprüft im Format YYYY-MM-DDTHH:MM:SSZ
+  const reason = isFresh ? "generated nach Sitzungsende des Referenztags"
+                         : "generated vor Sitzungsende des Referenztags";
+  return { ...base, isFresh, generated, lastTradingDay, reason };
 }
 
-function buildThresholdISO(schedule) {
-  const todayUTC = toDateString(new Date());
-  return `${todayUTC}T${schedule.thresholdHHMM}:00Z`;
+// Objekt unter dem Schlüssel "meta" auf der obersten Ebene des JSON-Textes.
+// Liest den Text zeichenweise (Strings und Escapes beachtet), bis auf Tiefe 1
+// der Schlüssel "meta" mit einem Objekt als Wert auftaucht; nur dieses Objekt
+// wird mit JSON.parse gelesen. Der meta-Block steht im Master am Anfang
+// (Archiv-Snapshot 11.12.2026: ab Zeichen 2786), der Lauf endet dort.
+function extractTopLevelMeta(raw) {
+  let depth = 0;
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    const c = raw[i];
+    if (c === '"') {
+      // String lesen
+      let j = i + 1;
+      while (j < n && raw[j] !== '"') { if (raw[j] === "\\") j++; j++; }
+      if (j >= n) return null;
+      const str = raw.slice(i + 1, j);
+      i = j + 1;
+      if (depth === 1) {
+        // Schlüssel auf oberster Ebene? Nächstes Nicht-Leerzeichen muss ":" sein.
+        let k = i;
+        while (k < n && /\s/.test(raw[k])) k++;
+        if (raw[k] === ":" && str === "meta") {
+          k++;
+          while (k < n && /\s/.test(raw[k])) k++;
+          if (raw[k] !== "{") return null;
+          const end = matchBrace(raw, k);
+          if (end < 0) return null;
+          try {
+            const obj = JSON.parse(raw.slice(k, end + 1));
+            return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : null;
+          } catch (_) { return null; }
+        }
+      }
+      continue;
+    }
+    if (c === "{" || c === "[") depth++;
+    else if (c === "}" || c === "]") depth--;
+    i++;
+  }
+  return null;
+}
+
+// Index der schließenden Klammer zum "{" an Position start, oder -1.
+function matchBrace(raw, start) {
+  let depth = 0, inStr = false;
+  for (let i = start; i < raw.length; i++) {
+    const c = raw[i];
+    if (inStr) {
+      if (c === "\\") { i++; continue; }
+      if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; continue; }
+    if (c === "{") depth++;
+    else if (c === "}") { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+function isIsoUtc(s) {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(s)) return false;
+  const d = new Date(s);
+  return !isNaN(d.getTime()) && d.toISOString().slice(0, 19) + "Z" === s;
 }
 
 // ─── GitHub workflow_dispatch ─────────────────────────────────────────────────
