@@ -41,7 +41,9 @@ Geprueft:
       daily_market_snapshot_us, keine Stunden-Regel.
   S7  Herkunft last_trading_day (#107): get_last_trading_day() setzt "spy" bzw. "fallback_today"
       (yfinance gemockt); Rueckgabewert unveraendert.
-  S8  Echte Archiv-Snapshots (SNAPSHOT_DIR) bestehen die Validierung gegen ihren Referenztag.
+  S8  Echte Archiv-Snapshots (SNAPSHOT_DIR, Anzahl mit SNAPSHOT_EXPECT) bestehen die Validierung
+      gegen ihren Referenztag; ohne SNAPSHOT_DIR SKIP (nicht als bestanden gezaehlt).
+      last_trading_day_source wird fuer Altdaten als "spy" angenommen — S8 belegt die Herkunft nicht.
   S6  Keine Netzwerkzugriffe (requests.get/put gesperrt), KV nur simuliert.
 
 Lauf: python3 tests/test_briefing_schritt2.py   (oder pytest)
@@ -56,6 +58,17 @@ logging.disable(logging.CRITICAL)
 import market_aggregator as ma
 
 WATCHDOG = os.path.join(HERE, "workers", "ko-watchdog", "ko-watchdog.js")
+
+
+class Skip(Exception):
+    pass
+
+
+def _skip(msg):
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        import pytest
+        pytest.skip(msg)
+    raise Skip(msg)
 
 
 def _no_network(*a, **k):
@@ -451,25 +464,30 @@ def test_s8_archive_runs_would_be_canonical():
     d = os.environ.get("SNAPSHOT_DIR", "")
     files = sorted(glob.glob(os.path.join(d, "*.json.gz"))) if d else []
     if not files:
-        print("    (S8 ohne SNAPSHOT_DIR nicht ausgefuehrt)")
-        return
+        _skip("SNAPSHOT_DIR nicht gesetzt oder leer")   # REVIEW-04: SKIP, nicht bestanden
+    exp = os.environ.get("SNAPSHOT_EXPECT", "")
+    if exp:
+        assert len(files) == int(exp), (len(files), exp)
     for f in files:
         with gzip.open(f, "rt", encoding="utf-8") as fh:
             m = json.load(fh)
         m["meta"].setdefault("last_trading_day_source", "spy")
         R = ma._reference_trading_day(ma._parse_iso_utc(m["meta"]["generated"]))
         assert ma._briefing_validation({"ok": True, "briefing": "x"}, m, R) == [], (f, R)
-    print(f"    ({len(files)} Archiv-Snapshots zulaessig)")
+    print(f"    ({len(files)} Archiv-Snapshots zulaessig: {', '.join(os.path.basename(f) for f in files)})")
 
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_s")]
-    fails = 0
+    fails = skips = 0
     for t in tests:
         _guard_install()
         try:
             t()
             print(f"OK    {t.__name__}")
+        except Skip as e:
+            skips += 1
+            print(f"SKIP  {t.__name__}: {e}")
         except AssertionError as e:
             fails += 1
             print(f"FAIL  {t.__name__}: {e}")
@@ -478,5 +496,5 @@ if __name__ == "__main__":
             print(f"ERROR {t.__name__}: {type(e).__name__}: {e}")
         finally:
             _guard_restore()
-    print(f"\n{len(tests) - fails}/{len(tests)} bestanden, {fails} Fehler")
+    print(f"\n{len(tests) - fails - skips}/{len(tests)} bestanden, {skips} uebersprungen, {fails} Fehler")
     sys.exit(1 if fails else 0)
