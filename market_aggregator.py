@@ -1306,7 +1306,22 @@ from pathlib import Path
 # ⚠️ Erneut gedriftet: v5.31.0–v5.36.0 (07./08.08.2026) wurden committet,
 # ohne diese Konstante mitzuziehen. Verlaessliche Codestand-Zuordnung im
 # Track Record laeuft seit 12.08.2026 ueber aggSha (GITHUB_SHA) in tr_layer.py.
-AGGREGATOR_VERSION = "5.48.0"
+AGGREGATOR_VERSION = "5.49.0"
+# v5.49.0 (11.12.2026): Morning-Briefing Schritt 1 (uiq-tracker #109, #114, #88; Muse-Zwischenbilanz
+# B5/B8/B12 + DIX). Nur Prompt-Text und DIX-ETF-Korb-Anzeige — KEINE Aenderung an MCM-Faktorwerten,
+# Signalen, Strategie-Gates, Scores oder tr:snap (Runde-2-neutral).
+#   (1) MCM-Faktoren vvix/skew bekommen ein Label (Rohwert + Z + Perzentil); value/signal unveraendert.
+#   (2) Prompt: HY-Spread und Net Liquidity formatiert statt rohem Dict-Dump (_fmt(dict) -> str(dict)).
+#   (3) HY-Signal: Niveau ODER relative Lage; relative Schwellen = Client-Registry ko-indicators.json
+#       hy_spread (risk Z>=1.5, caution Z>=0.5). Neue Felder signal_level/signal_relative.
+#       Das Signal steht nur im KI-Text/Anzeige, nicht in Gates (geprueft 11.12.2026).
+#   (4) Prompt: VIX-Termstruktur als VIX3M/VIX mit den Baendern von classify_regime_v2 (0,98/1,05).
+#   (5) FINRA-CSV: Spalten per Kopfzeile (Layout seit 28.02.2011: Date|Symbol|ShortVolume|...);
+#       bisher Symbol in Spalte 0 angenommen -> nie ein Treffer -> stiller Fallback auf OAuth,
+#       der ohne Datumsfilter die aeltesten Zeilen liefert (Stand 2026-01-06). Korb = SPY/QQQ/IWM/DIA
+#       wie in allen Anzeigen ("ETF-Korb"). Grund eines CSV-Fehlschlags wird geloggt.
+#   (6) DIX-ETF-Korb mit Datenstand aelter als DIX_ETF_MAX_AGE_DAYS Kalendertage wird nicht
+#       ausgegeben (dixEtfBasket=None, Wert/Datum in dixEtfBasketStale*); Prompt nennt Datenstand.
 # v5.48.0 (06.10.2026): D26 Variante A-1 (Axel-Entscheidung 06.10.2026) — REIN DIAGNOSTISCH.
 # D26 (P0): in Nacht-/Frueh-Laeufen liefert yfinance eine letzte Tageszeile mit Datum und
 # Volumen, aber Open/High/Low/Close = NaN. Folge in process_ticker(): price = Schluss des
@@ -8297,6 +8312,57 @@ def fetch_iv_percentile_data() -> dict:
     return lookup
 
 
+DIX_ETF_BASKET = ["SPY", "QQQ", "IWM", "DIA"]
+# Maximales Alter (Kalendertage) eines DIX-ETF-Korb-Werts, bevor er als veraltet gilt.
+# 5 Tage decken Wochenende + Feiertag + T+1 ab (Morgenlauf Montag nach Feiertagsfreitag).
+DIX_ETF_MAX_AGE_DAYS = 5
+
+
+def _finra_csv_columns(header):
+    """v5.49.0 (#114): Spaltenindizes (Symbol, ShortVolume, TotalVolume, Date|None)
+    aus der FINRA-Kopfzeile; None, wenn Pflichtspalten fehlen."""
+    names = [h.strip().lower().replace(" ", "") for h in (header or "").split("|")]
+    try:
+        i_sym = names.index("symbol")
+        i_short = names.index("shortvolume")
+        i_total = names.index("totalvolume")
+    except ValueError:
+        return None
+    i_date = names.index("date") if "date" in names else None
+    return i_sym, i_short, i_total, i_date
+
+
+def _dix_etf_age_days(date_str, now_utc=None):
+    """Alter eines Datums 'YYYY-MM-DD' oder 'YYYYMMDD' in Kalendertagen; None bei Formatfehler."""
+    from datetime import datetime as _dt, timezone as _tz
+    if not date_str:
+        return None
+    d = str(date_str).replace("-", "")
+    try:
+        day = _dt.strptime(d, "%Y%m%d").date()
+    except ValueError:
+        return None
+    now = now_utc or _dt.now(_tz.utc)
+    return (now.date() - day).days
+
+
+def _dix_etf_age_guard(finra_dix, dix_gex, now_utc=None):
+    """v5.49.0 (#114): Ein FINRA-Ergebnis mit Datenstand aelter als DIX_ETF_MAX_AGE_DAYS
+    (oder ohne lesbares Datum) wird verworfen; Wert/Datum/Quelle landen in
+    dix_gex["dixEtfBasketStale*"]. Gibt das (ggf. ersetzte) finra_dix zurueck."""
+    if not finra_dix.get("ok"):
+        return finra_dix
+    age = _dix_etf_age_days(finra_dix.get("date"), now_utc)
+    if age is not None and 0 <= age <= DIX_ETF_MAX_AGE_DAYS:
+        return finra_dix
+    log.warning(f"  FINRA DIX veraltet/ohne Datum: {finra_dix.get('dix')}% am "
+                f"{finra_dix.get('date')} (Alter {age} Tage, Grenze {DIX_ETF_MAX_AGE_DAYS}) — nicht ausgegeben")
+    dix_gex["dixEtfBasketStaleValue"] = finra_dix.get("dix")
+    dix_gex["dixEtfBasketStaleDate"] = finra_dix.get("date")
+    dix_gex["dixEtfBasketStaleSource"] = finra_dix.get("source")
+    return {"ok": False, "reason": f"veraltet (Stand {finra_dix.get('date')})"}
+
+
 def fetch_finra_dix_csv(sp500_tickers: list = None) -> dict:
     """Echter DIX (Dark Pool Index) via FINRA Reg SHO Daily CSV-Download.
 
@@ -8352,24 +8418,34 @@ def fetch_finra_dix_csv(sp500_tickers: list = None) -> dict:
     log.info(f"  FINRA DIX CSV: {url}")
 
     # ── CSV parsen ────────────────────────────────────────────────────────────
-    # Format: Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market|Date
-    # Letzte Zeile oft "Date|" Header-Wiederholung → überspringen
+    # v5.49.0 (#114): Spalten per Kopfzeile bestimmen. FINRA-Layout seit
+    # 28.02.2011: Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market
+    # (Quelle: finra.org DailyShortSaleVolumeFileLayout.pdf). Bis v5.48.0 wurde
+    # Symbol in Spalte 0 angenommen -> Spalte 0 ist das Datum -> nie ein Treffer
+    # -> stiller Fallback auf OAuth. Letzte Zeile = Trailer (Datensatzanzahl).
     ticker_data = {}  # {sym: {short: float, total: float}}
+    file_dates = set()
+    lines = r.text.splitlines()
+    cols = _finra_csv_columns(lines[0] if lines else "")
+    if cols is None:
+        return {"ok": False,
+                "reason": f"FINRA-Kopfzeile unbekannt (Datum {check_date}): {lines[0][:120] if lines else ''}"}
+    i_sym, i_short, i_total, i_date = cols
 
-    for line in r.text.splitlines():
+    for line in lines[1:]:
         parts = line.strip().split("|")
-        if len(parts) < 4:
+        if len(parts) <= max(i_sym, i_short, i_total):
             continue
-        sym = parts[0].strip().upper()
-        if sym in ("SYMBOL", "DATE", "") or not sym.isalpha() and "-" not in sym:
-            continue
+        sym = parts[i_sym].strip().upper()
         if sym not in universe:
             continue
         try:
-            short_v = float(parts[1])
-            total_v = float(parts[3])
+            short_v = float(parts[i_short])
+            total_v = float(parts[i_total])
         except (ValueError, IndexError):
             continue
+        if i_date is not None and len(parts) > i_date:
+            file_dates.add(parts[i_date].strip())
         if total_v <= 0:
             continue
         entry = ticker_data.setdefault(sym, {"short": 0.0, "total": 0.0})
@@ -8405,8 +8481,12 @@ def fetch_finra_dix_csv(sp500_tickers: list = None) -> dict:
         for sym, v in ticker_data.items()
     }
 
+    # Handelstag aus der Datei (Spalte Date), sonst aus dem Dateinamen; ISO-Format.
+    _d = max(file_dates) if file_dates else check_date
+    trade_date = f"{_d[:4]}-{_d[4:6]}-{_d[6:8]}" if len(_d) == 8 and _d.isdigit() else _d
+
     log.info(
-        f"  FINRA DIX CSV ✅: {round(dix_raw, 2)}% am {check_date} | "
+        f"  FINRA DIX CSV ✅: {round(dix_raw, 2)}% am {trade_date} | "
         f"{len(ticker_data)}/{len(universe)} Ticker | "
         f"Short {total_short_vol:.0f} / Total {total_vol:.0f}"
     )
@@ -8414,16 +8494,41 @@ def fetch_finra_dix_csv(sp500_tickers: list = None) -> dict:
     return {
         "ok":          True,
         "dix":         round(dix_raw, 2),
-        "date":        check_date,
+        "date":        trade_date,
         "perTicker":   per_ticker,
         "basket":      sorted(ticker_data.keys()),
         "basketSize":  len(ticker_data),
-        "methodology": "FINRA Reg SHO Daily CSV, dollar-gewichtet (ShortVol/TotalVol), "
-                       f"{len(ticker_data)} Universum-Ticker",
+        # v5.49.0: Beschreibung korrigiert — die Berechnung war nie dollar-gewichtet.
+        "methodology": "FINRA Reg SHO Daily CSV (Consolidated NMS), Summe ShortVolume / "
+                       f"Summe TotalVolume über {len(ticker_data)} Ticker",
         "source":      "finra_regsho_csv",
         "proxy":       False,
         "url":         url,
     }
+
+
+_HY_SIGNAL_ORDER = {"normal": 0, "erhöht": 1, "STRESS": 2}
+
+
+def _hy_signal_level(level):
+    """Bisherige Niveau-Regel (unveraendert): >5 % STRESS, >4 % erhöht."""
+    return "STRESS" if level > 5.0 else "erhöht" if level > 4.0 else "normal"
+
+
+def _hy_signal_relative(z):
+    """v5.49.0 (#88): relative Lage, Schwellen wie Client-Registry hy_spread."""
+    if not isinstance(z, (int, float)):
+        return None
+    return "STRESS" if z >= 1.5 else "erhöht" if z >= 0.5 else "normal"
+
+
+def _hy_signal_combined(level, z):
+    """Strengeres der beiden Signale; ohne Z nur Niveau."""
+    a = _hy_signal_level(level)
+    b = _hy_signal_relative(z)
+    if b is None:
+        return a
+    return a if _HY_SIGNAL_ORDER[a] >= _HY_SIGNAL_ORDER[b] else b
 
 
 def fetch_fred_macro() -> dict:
@@ -8495,8 +8600,12 @@ def fetch_fred_macro() -> dict:
                 "zscore":     z,
                 "percentile": p,
                 "n_obs":      len(hy),
-                "signal":     ("STRESS" if hy[-1][1] > 5.0 else
-                               "erhöht" if hy[-1][1] > 4.0 else "normal"),
+                # v5.49.0 (#88): Niveau ODER relative Lage. Relative Schwellen =
+                # Client-Registry (ko-indicators.json hy_spread: risk Z>=1.5,
+                # caution Z>=0.5). Nur KI-Text/Anzeige, kein Gate-Eingang.
+                "signal_level":    _hy_signal_level(hy[-1][1]),
+                "signal_relative": _hy_signal_relative(z),
+                "signal":          _hy_signal_combined(hy[-1][1], z),
                 "ok":         True,
             }
             log.info(f"  FRED HY-Spread: {hy[-1][1]:.2f}% (Z={z}, P{p}) — {result['hy_spread']['signal']}")
@@ -9769,6 +9878,20 @@ def calc_mcm_bull_indicator(market: dict, hist_data: dict, ios_market: dict) -> 
     return round(total_score / max_score * 100)
 
 
+def _mcm_label_zp(name, d, basis):
+    """v5.49.0 (#109): Prompt-Label 'NAME: Rohwert (Z-Score z, Perzentil p; Signal aus basis)'.
+    None, wenn kein Rohwert vorliegt (dann bleibt die bisherige Ausgabe 'fid: value')."""
+    cur = d.get("current")
+    if cur is None:
+        return None
+    z = d.get("zscore")
+    p = d.get("percentile")
+    z_txt = f"{z:+.2f}" if isinstance(z, (int, float)) else "n/v"
+    p_txt = f"{p}" if p is not None else "n/v"
+    n_txt = f", {d.get('n_days')} Tage" if d.get("n_days") else ""
+    return f"{name}: {cur} (Z-Score {z_txt}, Perzentil {p_txt}{n_txt}; Signal aus {basis})"
+
+
 def build_server_market_context(master):
     """market_context serverseitig — Pendant zu buildMarketContext() im JS-Port.
     Faktoren (14 + 3 Calendar):
@@ -9810,8 +9933,14 @@ def build_server_market_context(master):
             risk.append(fid)
 
     _add("vix",        vt.get("vix"),           _MCM_SIGNAL_RULES["vix"])
-    _add("vvix",        (zsc.get("vvix") or {}).get("zscore"), _MCM_SIGNAL_RULES["vvix"])
-    _add("skew",        (zsc.get("skew") or {}).get("percentile"), _MCM_SIGNAL_RULES["skew"])
+    # v5.49.0 (#109/B8): value/signal unveraendert (Z bzw. Perzentil); nur Label, damit der
+    # Prompt nicht "vvix: 0.41" ausgibt und die KI den Z-Score als Indexstand liest.
+    _vv = zsc.get("vvix") or {}
+    _sk = zsc.get("skew") or {}
+    _add("vvix",        _vv.get("zscore"), _MCM_SIGNAL_RULES["vvix"],
+         label=_mcm_label_zp("VVIX", _vv, "Z-Score"))
+    _add("skew",        _sk.get("percentile"), _MCM_SIGNAL_RULES["skew"],
+         label=_mcm_label_zp("SKEW", _sk, "Perzentil"))
     _add("pcr",         pcr_d.get("pcr"),        _MCM_SIGNAL_RULES["pcr"])
     _add("fear_greed",  fg.get("score"),         _MCM_SIGNAL_RULES["fear_greed"])
 
@@ -9949,6 +10078,63 @@ def calc_server_strategy_gates(regime, ctx):
 
 
 
+def _prompt_line_hy(hy):
+    """v5.49.0 (#109/B5): HY-Spread als lesbare Zeile statt str(dict)."""
+    if not isinstance(hy, dict) or not hy.get("ok"):
+        return "HY-Spread: n/v"
+    z = hy.get("zscore")
+    z_txt = f"{z:+.2f}" if isinstance(z, (int, float)) else "n/v"
+    rel = hy.get("signal_relative")
+    lvl = hy.get("signal_level")
+    basis = ""
+    if rel is not None and lvl is not None:
+        basis = f" (Niveau: {lvl}, relativ: {rel})"
+    return (f"HY-Spread (ICE BofA US High Yield): {hy.get('current')} % "
+            f"(Stand {hy.get('date', 'n/v')}; Z-Score {z_txt}, Perzentil {hy.get('percentile', 'n/v')} "
+            f"über {hy.get('n_obs', 'n/v')} Beobachtungen) → {hy.get('signal', 'n/v')}{basis}")
+
+
+def _prompt_line_net_liquidity(nl):
+    """v5.49.0 (#109): Net Liquidity als lesbare Zeile statt str(dict)."""
+    if not isinstance(nl, dict) or not nl.get("ok"):
+        return "Net Liquidity (Fed): n/v"
+    t = nl.get("trend_4w")
+    t_txt = f"{t:+.1f}" if isinstance(t, (int, float)) else "n/v"
+    return (f"Net Liquidity (Fed-Bilanz − TGA − RRP): {nl.get('current')} Mrd USD "
+            f"(Stand {nl.get('date', 'n/v')}; 4-Wochen-Trend {t_txt} Mrd USD) → {nl.get('signal', 'n/v')}")
+
+
+def _prompt_line_vix_term(vt):
+    """v5.49.0 (#109/B12): Termstruktur als VIX3M/VIX mit den Baendern von
+    classify_regime_v2 (<0,98 / 0,98–1,05 / >=1,05). Das Legacy-Feld vt["ratio"]
+    (VIX/VIX3M) und vt["structure"] bleiben im Master unveraendert."""
+    vix, v3 = (vt or {}).get("vix"), (vt or {}).get("vix3m")
+    if not isinstance(vix, (int, float)) or not isinstance(v3, (int, float)) or vix <= 0:
+        return "VIX-Termstruktur: n/v"
+    r = round(v3 / vix, 3)
+    if r < 0.98:
+        band = "invers/Backwardation (Band < 0,98)"
+    elif r < 1.05:
+        band = "flach (Band 0,98–1,05)"
+    else:
+        band = "Contango (Band ≥ 1,05)"
+    lage = "VIX über VIX3M" if vix > v3 else ("VIX unter VIX3M" if vix < v3 else "VIX gleich VIX3M")
+    return (f"VIX-Termstruktur: VIX3M/VIX = {r} → {band}; {lage} "
+            f"(Bänder wie Regime-Formel classify_regime_v2)")
+
+
+def _prompt_line_dix_etf(dix_gex):
+    """v5.49.0 (#114): DIX ETF-Korb nur mit Datenstand; veraltete Werte als n/v."""
+    dg = dix_gex or {}
+    if dg.get("dixEtfBasket") is not None:
+        return (f"DIX (ETF-Korb SPY/QQQ/IWM/DIA, FINRA {dg.get('dixEtfBasketSource', '-')}, "
+                f"Stand {dg.get('dixEtfBasketDate', 'n/v')}): {dg.get('dixEtfBasket')}%")
+    if dg.get("dixEtfBasketStaleDate"):
+        return (f"DIX (ETF-Korb): n/v — letzter verfügbarer Wert vom {dg.get('dixEtfBasketStaleDate')} "
+                f"ist veraltet. NIEMALS einen Wert nennen oder schätzen.")
+    return None
+
+
 def generate_daily_snapshot(master):
     """Generiert das Morning Briefing serverseitig via Anthropic API.
 
@@ -10043,6 +10229,8 @@ def generate_daily_snapshot(master):
             mlines.append(f"VIX: {_fmt(vix_term.get('vix'))}")
         if vix_term.get("vix3m") is not None:
             mlines.append(f"VIX3M: {_fmt(vix_term.get('vix3m'))}")
+        if vix_term.get("vix") is not None and vix_term.get("vix3m") is not None:
+            mlines.append(_prompt_line_vix_term(vix_term))
         # BUGFIX: PCR-Schema hat nur einen Blended-Wert (pcr["pcr"]), keine Equity/Index-Trennung
         if pcr_d.get("pcr") is not None:
             mlines.append(f"Put/Call-Ratio: {_fmt(pcr_d.get('pcr'))} ({pcr_d.get('signal', '—')})")
@@ -10053,9 +10241,9 @@ def generate_daily_snapshot(master):
         if dix_gex.get("gex") is not None:
             mlines.append(f"GEX (SqueezeMetrics, Markt-Gamma): {_fmt(dix_gex.get('gex'), 3)} Mrd USD"
                           + (" [negativ = Gamma-Flip-Zone, erhoehtes Gap-Risiko]" if dix_gex.get("gex", 0) < 0 else ""))
-        if dix_gex.get("dixEtfBasket") is not None:
-            mlines.append(f"DIX (ETF-Korb-Heuristik, {dix_gex.get('dixEtfBasketSource', '-')}): "
-                          f"{_fmt(dix_gex.get('dixEtfBasket'))}%")
+        _dix_etf_line = _prompt_line_dix_etf(dix_gex)
+        if _dix_etf_line:
+            mlines.append(_dix_etf_line)
         # Fear & Greed — robuster Check: score muss vorhanden und eine Zahl sein
         fg_score = fg.get('score') if fg else None
         if fg_score is not None:
@@ -10071,8 +10259,8 @@ def generate_daily_snapshot(master):
         mlines += ["", "--- MAKRO ---"]
         fred = market.get("fredMacro", {})
         if fred:
-            mlines.append(f"HY-Spread: {_fmt(fred.get('hy_spread'))} %")
-            mlines.append(f"Net Liquidity (Fed): {_fmt(fred.get('net_liquidity'), 0)} Mrd USD")
+            mlines.append(_prompt_line_hy(fred.get("hy_spread")))
+            mlines.append(_prompt_line_net_liquidity(fred.get("net_liquidity")))
 
         mlines += ["", "--- ROHSTOFFE & FX ---"]
         for key, label in [("gold", "Gold"), ("oil_wti", "Oel WTI"), ("btc", "Bitcoin")]:
@@ -10936,8 +11124,12 @@ def main():
     log.info(f"  FINRA DIX CSV (Reg SHO Direct Download, v5.34)...")
     try:
         # Universum: alle Stock-Ticker aus build_ticker_universe()
-        _sp500_set = [t for t in tickers if not t.endswith("-USD")]
-        finra_dix = fetch_finra_dix_csv(_sp500_set)
+        # v5.49.0 (#114): Korb = SPY/QQQ/IWM/DIA, wie alle Anzeigen ("ETF-Korb").
+        # Bis v5.48.0 wurde das Aktien-Universum uebergeben; wirksam wurde das nie,
+        # weil der CSV-Parser keine Zeile erkannte (s. fetch_finra_dix_csv).
+        finra_dix = fetch_finra_dix_csv(DIX_ETF_BASKET)
+        if not finra_dix.get("ok"):
+            log.warning(f"  FINRA DIX CSV ohne Ergebnis: {finra_dix.get('reason')}")
     except Exception as _e:
         log.warning(f"  FINRA DIX CSV fehlgeschlagen: {_e} — Fallback auf OAuth2")
         finra_dix = {"ok": False, "reason": str(_e)[:200]}
@@ -10950,6 +11142,10 @@ def main():
         except Exception as _e:
             log.warning(f"  FINRA DIX OAuth2 fehlgeschlagen: {_e}")
             finra_dix = {"ok": False, "reason": str(_e)[:200]}
+
+    # v5.49.0 (#114): Altersgrenze — ein veralteter Wert wird nicht als aktuell
+    # ausgegeben (Prompt und Frontend pruefen dixEtfBasket != null).
+    finra_dix = _dix_etf_age_guard(finra_dix, dix_gex)
 
     if finra_dix.get("ok"):
         # Nicht mehr ueberschreiben: dix_gex["dix"] bleibt der squeezemetrics-
