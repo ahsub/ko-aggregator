@@ -3,8 +3,9 @@
 
 Ein gruener Lauf soll bedeuten, dass die vorgesehenen Pruefungen tatsaechlich liefen:
   - mindestens MIN_EXECUTED ausgefuehrte (nicht uebersprungene) Tests,
-  - jede Testdatei tests/test_*.py erscheint mit mindestens einem Testfall im Bericht
-    (Suite-Integritaet: keine Datei faellt still heraus; REVIEW-02),
+  - jede Testdatei tests/test_*.py hat mindestens einen bestandenen Testfall im Bericht
+    (Suite-Integritaet: keine Datei faellt still heraus oder wird nur uebersprungen;
+    REVIEW-02, REVIEW-03),
   - uebersprungen nur Tests aus ALLOWED_SKIPS, gebunden an Modul UND Funktion (brauchen
     private Archiv-Snapshots, die CI nicht hat; lokal mit SNAPSHOT_DIR ausfuehren,
     Protokoll in den Pruefauftrag),
@@ -28,18 +29,18 @@ ALLOWED_SKIPS = {  # (Modul laut JUnit-classname, Testfunktion)
 def main(path, tests_dir="tests"):
     root = ET.parse(path).getroot()
     passed, skipped, failed = [], [], []
-    modules_seen = set()
+    modules_passed = set()
     for tc in root.iter("testcase"):
         cls = tc.get("classname", "")
         name = tc.get("name", "").split("[")[0]
         ident = f"{cls}::{tc.get('name', '')}"
-        modules_seen.add(cls.split("::")[0])
         if tc.find("skipped") is not None:
             skipped.append(((cls, name), ident))
         elif tc.find("failure") is not None or tc.find("error") is not None:
             failed.append(ident)
         else:
             passed.append(ident)
+            modules_passed.add(cls)
     print(f"bestanden: {len(passed)}  uebersprungen: {len(skipped)}  fehlgeschlagen: {len(failed)}")
     for _, ident in skipped:
         print(f"  uebersprungen: {ident}")
@@ -53,10 +54,10 @@ def main(path, tests_dir="tests"):
         bad.append("nicht zugelassene Skips: " + ", ".join(unexpected))
     files = sorted(glob.glob(os.path.join(tests_dir, "test_*.py")))
     expected = {os.path.splitext(f)[0].replace(os.sep, ".") for f in files}
-    missing = sorted(m for m in expected if not any(s == m or s.startswith(m + ".") for s in modules_seen))
-    print(f"Testdateien: {len(expected)}, im Bericht vertreten: {len(expected) - len(missing)}")
+    missing = sorted(m for m in expected if not any(s == m or s.startswith(m + ".") for s in modules_passed))
+    print(f"Testdateien: {len(expected)}, mit bestandenem Test: {len(expected) - len(missing)}")
     if missing:
-        bad.append("Testdateien ohne Testfall im Bericht: " + ", ".join(missing))
+        bad.append("Testdateien ohne bestandenen Test im Bericht: " + ", ".join(missing))
     if bad:
         print("FEHLER: " + "; ".join(bad))
         return 1
