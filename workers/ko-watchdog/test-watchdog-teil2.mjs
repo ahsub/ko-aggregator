@@ -102,16 +102,17 @@ await cronCase('F4 Di 18.01.2028 04:15 nach MLK 2028, Fr-Daten', '2028-01-18T04:
 await cronCase('F5 Mo 03.01.2028 04:15 (Neujahr Sa, nicht nachgeholt), Fr-Daten', '2028-01-03T04:15:00Z', C04,
   { generated: '2028-01-01T04:20:00Z', last_trading_day: '2027-12-31' }, false, { expectRef: '2027-12-31' });
 // last_trading_day
-await cronCase('L1 generated spät, last_trading_day hinkt (Datenanbieter)', '2026-12-09T04:15:00Z', C04,
-  { generated: '2026-12-08T22:10:00Z', last_trading_day: '2026-12-07' }, true, { expectRef: '2026-12-08' });
+// last_trading_day wird seit REVIEW-02 nicht ausgewertet (uiq-tracker #107):
+await cronCase('L1 generated spät, last_trading_day hinkt → nur informativ', '2026-12-09T04:15:00Z', C04,
+  { generated: '2026-12-08T22:10:00Z', last_trading_day: '2026-12-07' }, false, { expectRef: '2026-12-08' });
 await cronCase('L2 last_trading_day fehlt (alter Stand), generated passt', '2026-12-09T04:15:00Z', C04,
   { generated: '2026-12-08T22:10:00Z' }, false, { expectRef: '2026-12-08' });
 await cronCase('L3 last_trading_day passt, generated vor Sitzungsende', '2026-12-09T04:15:00Z', C04,
   { generated: '2026-12-08T20:00:00Z', last_trading_day: '2026-12-08' }, true, { expectRef: '2026-12-08' });
-await cronCase('L4 last_trading_day jünger als Referenztag (Ersatzwert Sa)', '2026-12-06T04:15:00Z', C04,
-  { generated: '2026-12-05T03:28:56Z', last_trading_day: '2026-12-05' }, true, { expectRef: '2026-12-04' });
-await cronCase('L5 last_trading_day kein gültiges Datum', '2026-12-09T04:15:00Z', C04,
-  { generated: '2026-12-08T22:10:00Z', last_trading_day: '2026-13-45' }, true, { expectRef: '2026-12-08' });
+await cronCase('L4 Ersatzwert date.today() (Sa) → kein Dispatch-Kreislauf', '2026-12-06T04:15:00Z', C04,
+  { generated: '2026-12-05T03:28:56Z', last_trading_day: '2026-12-05' }, false, { expectRef: '2026-12-04' });
+await cronCase('L5 last_trading_day ungültig/null → ohne Einfluss', '2026-12-09T04:15:00Z', C04,
+  { generated: '2026-12-08T22:10:00Z', last_trading_day: null }, false, { expectRef: '2026-12-08' });
 // Auslesen nur aus dem meta-Block
 await cronCase('M1 Köder-Feld "generated"/"last_trading_day" vor meta', '2026-12-09T04:15:00Z', C04,
   {}, true, { expectRef: '2026-12-08', raw: JSON.stringify({ schema: { documentation: { meta: 'x' } },
@@ -119,6 +120,14 @@ await cronCase('M1 Köder-Feld "generated"/"last_trading_day" vor meta', '2026-1
     meta: { generated: '2026-12-08T04:18:00Z', last_trading_day: '2026-12-07' } }) });
 await cronCase('M2 String mit Klammern und "meta" im meta-Block', '2026-12-09T04:15:00Z', C04,
   {}, false, { expectRef: '2026-12-08', raw: JSON.stringify({ meta: { note: 'a } b { "meta": {', generated: '2026-12-08T22:10:00Z', last_trading_day: '2026-12-08' } }) });
+await cronCase('M4 verschachteltes meta-Objekt mit generated vor Top-Level-meta', '2026-12-09T04:15:00Z', C04,
+  {}, true, { expectRef: '2026-12-08', raw: JSON.stringify({ schema: { meta: { generated: '2099-01-01T00:00:00Z' } },
+    meta: { generated: '2026-12-08T04:18:00Z' }, tickers: { A: { meta: { generated: '2099-01-01T00:00:00Z' } } } }) });
+await cronCase('M5 nur verschachteltes meta, kein Top-Level-meta', '2026-12-09T04:15:00Z', C04,
+  {}, true, { expectRef: '2026-12-08', raw: JSON.stringify({ schema: { meta: { generated: '2099-01-01T00:00:00Z' } }, market: {} }) });
+await cronCase('M6 Top-Level-meta nach Array mit verschachteltem meta', '2026-12-09T04:15:00Z', C04,
+  {}, false, { expectRef: '2026-12-08', raw: JSON.stringify({ list: [{ meta: { generated: '2000-01-01T00:00:00Z' } }, 'x\\"y'],
+    meta: { generated: '2026-12-08T22:10:00Z' } }) });
 await cronCase('M3 generated Format ungültig', '2026-12-09T04:15:00Z', C04,
   { generated: '2026-12-08 22:10', last_trading_day: '2026-12-08' }, true, { expectRef: '2026-12-08' });
 // Grenze 21:30 UTC und Cron 22:45
@@ -136,7 +145,7 @@ await cronCase('E3 KV-Lesefehler', '2026-12-09T04:15:00Z', C04,
 // /status ohne Dispatch, Feiertagsgrenze
 await statusCase('S1 /status frisch, kein Dispatch', '2026-12-09T04:15:00Z',
   { generated: '2026-12-08T22:10:00Z', last_trading_day: '2026-12-08' },
-  (b) => b.isFresh === true && b.referenceDay === '2026-12-08' && b.holidayWarning === null);
+  (b) => b.isFresh === true && b.referenceDay === '2026-12-08' && b.holidayWarning === null && b.lastTradingDay === '2026-12-08');
 await statusCase('S2 /status 2028 ohne Warnung', '2028-01-05T04:15:00Z',
   { generated: '2028-01-04T22:10:00Z', last_trading_day: '2028-01-04' },
   (b) => b.referenceDay === '2028-01-04' && b.holidayWarning === null);

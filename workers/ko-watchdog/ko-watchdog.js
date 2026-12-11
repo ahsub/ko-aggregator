@@ -1,29 +1,28 @@
 /**
  * ko-watchdog — Cloudflare Worker
  * =====================================
- * Stand: SUITE №85 Phase 1 Teil 2 (11.12.2026, nach REVIEW-01) — Frischeprüfung
+ * Stand: SUITE №85 Phase 1 Teil 2 (11.12.2026, nach REVIEW-02) — Frischeprüfung
  * nach Referenz-Handelstag statt nach UTC-Kalendertag.
  *
  * Logik:
- *   1. Liest master_market_data aus KV und daraus den Block "meta" (erstes
- *      Objekt unter dem Schlüssel "meta", das "generated" enthält; nur dieser
- *      Block wird geparst): meta.generated (ISO-Zeitstempel, Format geprüft) und
- *      meta.last_trading_day (YYYY-MM-DD; fehlt bei alten Ständen).
+ *   1. Liest master_market_data aus KV und daraus das Objekt "meta" auf der
+ *      obersten Ebene (nur dieses wird geparst): meta.generated (ISO-Zeitstempel,
+ *      Format geprüft). meta.last_trading_day wird nur protokolliert.
  *   2. Bestimmt den Referenz-Handelstag R für den Prüfzeitpunkt (UTC):
  *        - Ab 21:30 UTC gilt der aktuelle UTC-Tag als Kandidat, vorher der
  *          Vortag (21:30 UTC = Ende des Schutzfensters der Session-Schranke im
  *          Workflow; erst danach darf ein Lauf die Daten des Tages liefern).
  *        - Vom Kandidaten wird rückwärts bis zum nächsten NYSE-Handelstag
  *          gegangen (Wochenende und US_HOLIDAYS ausgenommen).
- *   3. Frisch, wenn BEIDES gilt:
- *        a) meta.generated >= R T21:30:00Z (Lauf nach Ende der Sitzung von R)
- *        b) meta.last_trading_day == R (falls vorhanden; sonst nur a)
- *      b) ist ein zusätzlicher Filter, kein Nachweis: Der Aggregator setzt
- *      last_trading_day aus dem letzten SPY-Tagesbalken, fällt bei einem
- *      Abruffehler aber auf das Kalenderdatum zurück (market_aggregator.py
- *      get_last_trading_day()). In diesem Fall wirkt nur a) — das ist nicht
- *      schwächer als die Prüfung vor Teil 2 (nur generated). Abhilfe über eine
- *      Herkunftskennung im Aggregator ist ein eigener Arbeitspunkt.
+ *   3. Frisch, wenn meta.generated >= R T21:30:00Z (Lauf nach Ende der
+ *      Sitzung von R).
+ *      meta.last_trading_day wird bewusst NICHT ausgewertet: Der Aggregator
+ *      setzt es aus dem letzten SPY-Tagesbalken, fällt bei einem Abruffehler
+ *      aber still auf das Kalenderdatum zurück (market_aggregator.py
+ *      get_last_trading_day()); ein solcher Wert würde je nach Vergleich
+ *      fälschlich bestätigen oder wiederholte Dispatches auslösen (REVIEW-01/02).
+ *      Auswertung erst nach einer Herkunftskennung im Aggregator
+ *      (uiq-tracker #107).
  *   4. Frisch → nichts tun. Nicht frisch → workflow_dispatch.
  *
  * Gilt für jeden Cron-Ausdruck gleich; der Cron-Ausdruck wird nur protokolliert.
@@ -104,7 +103,7 @@ async function runWatchdog(env, cron) {
   try {
     const f = await checkFreshness(env, now);
     log.push(`Referenz-Handelstag: ${f.referenceDay} | erwartet generated >= ${f.requiredGenerated}` +
-             ` und last_trading_day = ${f.referenceDay}`);
+             ` (last_trading_day nur informativ)`);
     log.push(`KV generated: ${f.generated ?? "nicht lesbar"} | last_trading_day: ${f.lastTradingDay ?? "nicht vorhanden"}`);
     if (f.holidayWarning) log.push(`WARNUNG: ${f.holidayWarning}`);
     if (f.error) log.push(`Hinweis: ${f.error}`);
@@ -165,79 +164,93 @@ async function checkFreshness(env, now) {
              reason: "master_market_data fehlt", error: "master_market_data nicht im KV" };
   }
 
-  // master_market_data ist mehrere MB — kein vollständiges Parsen. Gesucht
-  // wird das erste Objekt unter dem Schlüssel "meta", das "generated" enthält;
-  // nur dieses Objekt wird geparst. Ein String-Wert "meta" (z. B. in
-  // schema.documentation) oder ein gleichnamiges Feld in einem anderen Block
-  // wird so nicht verwendet.
-  const meta = extractMeta(raw);
+  // master_market_data ist mehrere MB — kein vollständiges Parsen. Gelesen
+  // wird nur das Objekt unter dem Schlüssel "meta" auf der obersten Ebene;
+  // gleichnamige Schlüssel in verschachtelten Objekten (z. B.
+  // schema.documentation.meta) werden nicht verwendet.
+  const meta = extractTopLevelMeta(raw);
   if (!meta) {
     return { ...base, isFresh: false, generated: null, lastTradingDay: null,
-             reason: "meta-Block nicht gefunden", error: "Parse-Fehler: kein meta-Objekt mit generated" };
+             reason: "meta-Objekt auf oberster Ebene nicht gefunden", error: "Parse-Fehler: kein Top-Level-meta" };
   }
   const generated = typeof meta.generated === "string" ? meta.generated : null;
-  const lastTradingDay = typeof meta.last_trading_day === "string" ? meta.last_trading_day : null;
+  const lastTradingDay = "last_trading_day" in meta ? meta.last_trading_day : null;  // nur informativ
 
   if (!generated || !isIsoUtc(generated)) {
     return { ...base, isFresh: false, generated, lastTradingDay,
              reason: "generated fehlt oder Format ungültig", error: "generated nicht im Format YYYY-MM-DDTHH:MM:SSZ" };
   }
-  if (lastTradingDay !== null && !isIsoDate(lastTradingDay)) {
-    return { ...base, isFresh: false, generated, lastTradingDay,
-             reason: "last_trading_day Format ungültig", error: "last_trading_day nicht im Format YYYY-MM-DD" };
-  }
 
-  const generatedOk = generated >= requiredGenerated;   // ISO-8601, lexikografisch vergleichbar
-  const ltdOk = lastTradingDay === null ? true : lastTradingDay === referenceDay;
-  const isFresh = generatedOk && ltdOk;
-  const reason = isFresh
-    ? (lastTradingDay === null ? "generated nach Sitzungsende (last_trading_day fehlt)" : "generated und last_trading_day passen")
-    : (!generatedOk ? "generated vor Ende der Sitzung des Referenztags"
-       : (lastTradingDay < referenceDay ? "last_trading_day älter als Referenztag"
-                                        : "last_trading_day jünger als Referenztag (Lauf während der Sitzung oder Ersatzwert)"));
-
+  const isFresh = generated >= requiredGenerated;   // beide geprüft im Format YYYY-MM-DDTHH:MM:SSZ
+  const reason = isFresh ? "generated nach Sitzungsende des Referenztags"
+                         : "generated vor Sitzungsende des Referenztags";
   return { ...base, isFresh, generated, lastTradingDay, reason };
 }
 
-// Erstes Objekt unter einem Schlüssel "meta", das ein Feld "generated" hat.
-// Sucht die öffnende Klammer, ermittelt das schließende Gegenstück unter
-// Beachtung von Strings und Escapes und parst nur diesen Ausschnitt.
-function extractMeta(raw) {
-  const re = /"meta"\s*:\s*\{/g;
-  let m;
-  while ((m = re.exec(raw)) !== null) {
-    const start = m.index + m[0].length - 1;
-    let depth = 0, inStr = false, end = -1;
-    for (let i = start; i < raw.length; i++) {
-      const c = raw[i];
-      if (inStr) {
-        if (c === "\\") { i++; continue; }
-        if (c === '"') inStr = false;
-        continue;
+// Objekt unter dem Schlüssel "meta" auf der obersten Ebene des JSON-Textes.
+// Liest den Text zeichenweise (Strings und Escapes beachtet), bis auf Tiefe 1
+// der Schlüssel "meta" mit einem Objekt als Wert auftaucht; nur dieses Objekt
+// wird mit JSON.parse gelesen. Der meta-Block steht im Master am Anfang
+// (Archiv-Snapshot 11.12.2026: ab Zeichen 2786), der Lauf endet dort.
+function extractTopLevelMeta(raw) {
+  let depth = 0;
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    const c = raw[i];
+    if (c === '"') {
+      // String lesen
+      let j = i + 1;
+      while (j < n && raw[j] !== '"') { if (raw[j] === "\\") j++; j++; }
+      if (j >= n) return null;
+      const str = raw.slice(i + 1, j);
+      i = j + 1;
+      if (depth === 1) {
+        // Schlüssel auf oberster Ebene? Nächstes Nicht-Leerzeichen muss ":" sein.
+        let k = i;
+        while (k < n && /\s/.test(raw[k])) k++;
+        if (raw[k] === ":" && str === "meta") {
+          k++;
+          while (k < n && /\s/.test(raw[k])) k++;
+          if (raw[k] !== "{") return null;
+          const end = matchBrace(raw, k);
+          if (end < 0) return null;
+          try {
+            const obj = JSON.parse(raw.slice(k, end + 1));
+            return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : null;
+          } catch (_) { return null; }
+        }
       }
-      if (c === '"') { inStr = true; continue; }
-      if (c === "{") depth++;
-      else if (c === "}") { depth--; if (depth === 0) { end = i; break; } }
+      continue;
     }
-    if (end < 0) return null;
-    try {
-      const obj = JSON.parse(raw.slice(start, end + 1));
-      if (obj && typeof obj === "object" && "generated" in obj) return obj;
-    } catch (_) { /* nächsten Treffer prüfen */ }
+    if (c === "{" || c === "[") depth++;
+    else if (c === "}" || c === "]") depth--;
+    i++;
   }
   return null;
+}
+
+// Index der schließenden Klammer zum "{" an Position start, oder -1.
+function matchBrace(raw, start) {
+  let depth = 0, inStr = false;
+  for (let i = start; i < raw.length; i++) {
+    const c = raw[i];
+    if (inStr) {
+      if (c === "\\") { i++; continue; }
+      if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; continue; }
+    if (c === "{") depth++;
+    else if (c === "}") { depth--; if (depth === 0) return i; }
+  }
+  return -1;
 }
 
 function isIsoUtc(s) {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(s)) return false;
   const d = new Date(s);
   return !isNaN(d.getTime()) && d.toISOString().slice(0, 19) + "Z" === s;
-}
-
-function isIsoDate(s) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
-  const d = new Date(s + "T00:00:00Z");
-  return !isNaN(d.getTime()) && toDateString(d) === s;
 }
 
 // ─── GitHub workflow_dispatch ─────────────────────────────────────────────────
