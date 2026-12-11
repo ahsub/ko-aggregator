@@ -9446,8 +9446,10 @@ def _briefing_validation(snap_result, master, ref_day):
     Vollstaendig und validiert heisst (REVIEW-01 Punkt 4):
       - Briefing erzeugt (ok) und Text nicht leer;
       - meta.generated im Watchdog-Format und >= R T21:30Z;
-      - meta.last_trading_day == R und meta.last_trading_day_source == "spy" (damit ist R das
-        Datum der letzten SPY-Tageskerze; Rueckfall auf date.today() wird abgewiesen, #107);
+      - meta.last_trading_day == R und meta.last_trading_day_source == "spy" (Rueckfall auf
+        date.today() wird abgewiesen, #107);
+      - SPY-Datensatz in master.tickers: _lastCloseDate == R und _lastRowIncomplete False
+        (dieselbe Kurszeile, die D26 bewertet; REVIEW-03);
       - D26/D27-Diagnose vorhanden und unauffaellig: data_integrity.schema gesetzt,
         lastRowIncomplete.spy ist ausdruecklich False (None = Diagnose fehlt), flags leer
         (weder LAST_ROW_INCOMPLETE noch LABEL_AHEAD_OF_TICKER_DATA)."""
@@ -9465,6 +9467,18 @@ def _briefing_validation(snap_result, master, ref_day):
         reasons.append(f"Lauf vor Handelsschluss von {ref_day}")
     if str(meta.get("last_trading_day") or "") != ref_day:
         reasons.append(f"letzter Handelstag der Kursdaten {meta.get('last_trading_day')} statt {ref_day}")
+    # REVIEW-03: R muss das Datum genau der SPY-Kurszeile sein, die die D26-Diagnose geprueft
+    # hat — SPY-Datensatz aus master["tickers"] (process_ticker, gleiche hist_df wie
+    # _lastRowIncomplete): _lastCloseDate == R und _lastRowIncomplete ausdruecklich False.
+    spy_rec = next((t for t in ((master or {}).get("tickers") or [])
+                    if isinstance(t, dict) and t.get("sym") == "SPY"), None)
+    if spy_rec is None:
+        reasons.append("SPY-Datensatz fehlt in master.tickers")
+    else:
+        if spy_rec.get("_lastCloseDate") != ref_day:
+            reasons.append(f"SPY-Kurszeile vom {spy_rec.get('_lastCloseDate')} statt {ref_day}")
+        if spy_rec.get("_lastRowIncomplete") is not False:
+            reasons.append(f"SPY _lastRowIncomplete {spy_rec.get('_lastRowIncomplete')!r} statt False")
     if meta.get("last_trading_day_source") != "spy":
         # REVIEW-02: ohne Herkunft "spy" ist last_trading_day == R kein Frische-Nachweis
         # (Rueckfall auf date.today(), #107).

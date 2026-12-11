@@ -20,6 +20,7 @@ Geprueft:
       Zeitgrenze, nur aus verschiedenen Zeitpunkten.
   S2  Validierung: zulaessiger Lauf ohne Gruende; je Fehlerfall genau der erwartete Grund
       (Briefing fehlt/leer, generated unlesbar oder mit Sekundenbruchteilen, last_trading_day != R,
+      Herkunft != spy, SPY-Datensatz fehlt / _lastCloseDate != R / _lastRowIncomplete nicht False,
       D26-SPY True, SPY-Diagnose None, Diagnose fehlt, Flags LAST_ROW_INCOMPLETE /
       LABEL_AHEAD_OF_TICKER_DATA).
   S3  Ablauf mit simuliertem KV: erster Lauf kanonisch (+ Lese-Schluessel), weitere -> je eigener
@@ -40,6 +41,7 @@ Geprueft:
       daily_market_snapshot_us, keine Stunden-Regel.
   S7  Herkunft last_trading_day (#107): get_last_trading_day() setzt "spy" bzw. "fallback_today"
       (yfinance gemockt); Rueckgabewert unveraendert.
+  S8  Echte Archiv-Snapshots (SNAPSHOT_DIR) bestehen die Validierung gegen ihren Referenztag.
   S6  Keine Netzwerkzugriffe (requests.get/put gesperrt), KV nur simuliert.
 
 Lauf: python3 tests/test_briefing_schritt2.py   (oder pytest)
@@ -159,8 +161,12 @@ def test_s1b_freshness_equivalence():
 
 
 # ── S2 ───────────────────────────────────────────────────────────────────────
-def _master(gen, ltd, spy_incomplete=False, flags=(), schema="data_integrity/1", di=True, src="spy"):
-    m = {"meta": {"generated": gen, "last_trading_day": ltd, "last_trading_day_source": src}}
+def _master(gen, ltd, spy_incomplete=False, flags=(), schema="data_integrity/1", di=True, src="spy",
+            spy_close=None, spy_row=False, spy=True):
+    m = {"meta": {"generated": gen, "last_trading_day": ltd, "last_trading_day_source": src},
+         "tickers": [{"sym": "QQQ", "_lastCloseDate": ltd, "_lastRowIncomplete": False}]}
+    if spy:
+        m["tickers"].append({"sym": "SPY", "_lastCloseDate": spy_close or ltd, "_lastRowIncomplete": spy_row})
     if di:
         m["meta"]["data_integrity"] = {"schema": schema, "flags": list(flags),
                                        "lastRowIncomplete": {"spy": spy_incomplete}}
@@ -179,8 +185,8 @@ def test_s2_validation():
         ({"ok": True, "briefing": "  "}, m, "Text leer"),
         (SNAP_OK, _master("2026-12-11 22:05", R), "unlesbar"),
         (SNAP_OK, _master("2026-12-11T20:00:00Z", R), "vor Handelsschluss"),
-        (SNAP_OK, _master("2026-12-11T22:05:00Z", "2026-12-12"), "letzter Handelstag"),
-        (SNAP_OK, _master("2026-12-11T22:05:00Z", None), "letzter Handelstag"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", "2026-12-12", spy_close=R), "letzter Handelstag"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", None, spy_close=R), "letzter Handelstag"),
         (SNAP_OK, _master("2026-12-11T22:05:00Z", R, spy_incomplete=True), "SPY-Tageszeile unvollstaendig"),
         (SNAP_OK, _master("2026-12-11T22:05:00Z", R, spy_incomplete=None), "SPY-Diagnose fehlt"),
         (SNAP_OK, _master("2026-12-11T22:05:00Z", R, di=False), "Diagnose fehlt"),
@@ -190,6 +196,10 @@ def test_s2_validation():
         (SNAP_OK, _master("2026-12-11T22:05:00.123Z", R), "unlesbar"),
         (SNAP_OK, _master("2026-12-11T22:05:00Z", R, src="fallback_today"), "Herkunft"),
         (SNAP_OK, _master("2026-12-11T22:05:00Z", R, src=None), "Herkunft"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, spy=False), "SPY-Datensatz fehlt"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, spy_close="2026-12-10"), "SPY-Kurszeile vom 2026-12-10"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, spy_row=None), "_lastRowIncomplete None"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, spy_row=True), "_lastRowIncomplete True"),
     ]
     for snap, mm, expect in cases:
         r = ma._briefing_validation(snap, mm, R)
@@ -430,6 +440,26 @@ def test_s7_last_trading_day_source():
         assert ma._LAST_TRADING_DAY_SOURCE == "fallback_today"
     finally:
         ma.yf.download = old
+
+
+# ── S8 ───────────────────────────────────────────────────────────────────────
+def test_s8_archive_runs_would_be_canonical():
+    """Echte Archiv-Snapshots (SNAPSHOT_DIR, *.json.gz aus uiq-archive) bestehen die Validierung
+    gegen ihren eigenen Referenztag; last_trading_day_source gab es vor v5.50.0 nicht und wird
+    als "spy" angenommen (die uebrigen Pruefungen laufen auf den echten Feldern)."""
+    import gzip, glob
+    d = os.environ.get("SNAPSHOT_DIR", "")
+    files = sorted(glob.glob(os.path.join(d, "*.json.gz"))) if d else []
+    if not files:
+        print("    (S8 ohne SNAPSHOT_DIR nicht ausgefuehrt)")
+        return
+    for f in files:
+        with gzip.open(f, "rt", encoding="utf-8") as fh:
+            m = json.load(fh)
+        m["meta"].setdefault("last_trading_day_source", "spy")
+        R = ma._reference_trading_day(ma._parse_iso_utc(m["meta"]["generated"]))
+        assert ma._briefing_validation({"ok": True, "briefing": "x"}, m, R) == [], (f, R)
+    print(f"    ({len(files)} Archiv-Snapshots zulaessig)")
 
 
 if __name__ == "__main__":
