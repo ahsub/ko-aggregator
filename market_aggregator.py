@@ -1326,6 +1326,10 @@ AGGREGATOR_VERSION = "5.49.0"
 #   (6) DIX-ETF-Korb mit mehr als DIX_ETF_MAX_MISSED_SESSIONS verpassten NYSE-Handelstagen,
 #       ohne/unlesbares oder kuenftiges Datum wird nicht ausgegeben (dixEtfBasket=None,
 #       dixEtfBasketStale*); Prompt nennt Datenstand, Korbgroesse oder n/v mit Grund.
+#   (7) Ablauf CSV -> OAuth-Ersatzweg -> Aktualitaet in _assemble_finra_dix() (testbar); CSV-Grund
+#       in dixEtfBasketCsvReason. Server-Prompt nennt "dix" nur bei Quelle SqueezeMetrics (ein
+#       FINRA-Ersatzwert mit dixSource *_fallback erscheint dort nicht). CSV-Werte: nur endlich,
+#       nicht negativ, ShortVolume <= TotalVolume. FINRA-Funktionen nicht mehr "echter DIX".
 # v5.48.0 (06.10.2026): D26 Variante A-1 (Axel-Entscheidung 06.10.2026) — REIN DIAGNOSTISCH.
 # D26 (P0): in Nacht-/Frueh-Laeufen liefert yfinance eine letzte Tageszeile mit Datum und
 # Volumen, aber Open/High/Low/Close = NaN. Folge in process_ticker(): price = Schluss des
@@ -8075,7 +8079,13 @@ def build_sector_holdings(etf_ticker: str, xlsx_path: str, top_n: int = 15) -> d
 
 
 def fetch_finra_dix() -> dict:
-    """Echter DIX (Dark Pool Index) via FINRA Query API — regShoDaily-Dataset.
+    """DIX-Proxy (ETF-Korb) via FINRA Query API — regShoDaily-Dataset. Ersatzweg zu
+    fetch_finra_dix_csv(); gleiche Kennzahl: FINRA-Off-Exchange-Short-Volume-Quote
+    (Summe ShortVolume / Summe TotalVolume, volumengewichtet), kein SqueezeMetrics-DIX.
+
+    v5.49.0 (#114): Ohne Datumsfilter liefert die API die aeltesten Zeilen zuerst
+    (Lauf 48773067240: Stand 2026-01-06 bei 6.966.670 Zeilen). Ergebnisse werden
+    deshalb von _dix_etf_age_guard geprueft; nur ein vollstaendiger Korb ist ok.
 
     v3 (10.07.2026, nach zwei Testläufen): Echte Feldnamen jetzt bekannt
     (securitiesInformationProcessorSymbolIdentifier, totalParQuantity,
@@ -8086,8 +8096,9 @@ def fetch_finra_dix() -> dict:
     (FINRA's compareFilter-Syntax bleibt unklar, GET+Pagination ist dokumentiert
     und robust).
 
-    Methodik nach SqueezeMetrics-Whitepaper "Short is Long": Short-Volumen
-    relativ zum Gesamtvolumen, ETF-Korb (SPY/QQQ/IWM/DIA) als Marktbreite-Proxy.
+    Kennzahl: Short-Volumen relativ zum Gesamtvolumen ueber den ETF-Korb
+    (SPY/QQQ/IWM/DIA). (Bis v5.48.0 hiess es hier "nach SqueezeMetrics-Whitepaper";
+    die Berechnung entspricht dem SqueezeMetrics-DIX nicht.)
 
     Benötigt Secrets: FINRA_CLIENT_ID, FINRA_CLIENT_SECRET
     """
@@ -8185,7 +8196,7 @@ def fetch_finra_dix() -> dict:
             v["pct"] = round(v["short"] / v["total"] * 100, 2) if v["total"] else None
 
         dix_pct = round(total_short / total_volume * 100, 2)
-        log.info(f"  FINRA DIX (echt): {dix_pct}% am {latest_date} "
+        log.info(f"  FINRA DIX-Proxy (OAuth): {dix_pct}% am {latest_date} "
                  f"(Short {total_short:.0f} / Total {total_volume:.0f})")
 
         return {
@@ -8405,7 +8416,12 @@ def _parse_finra_cnms(text, basket, file_date):
             total_v = float(parts[i_total])
         except ValueError:
             return {"status": "error", "reason": f"Zahlenformat {sym}: {line[:60]!r}"}
-        if total_v <= 0:
+        # REVIEW-02: float() akzeptiert nan/inf; nur endliche, nicht negative Werte
+        # mit ShortVolume <= TotalVolume sind gueltig.
+        if not (math.isfinite(short_v) and math.isfinite(total_v)) or short_v < 0 or total_v < 0 \
+                or short_v > total_v:
+            return {"status": "error", "reason": f"Wert ungueltig {sym}: {line[:60]!r}"}
+        if total_v == 0:
             continue
         e = ticker_data.setdefault(sym, {"short": 0.0, "total": 0.0})
         e["short"] += short_v
@@ -8470,6 +8486,55 @@ def _dix_etf_age_guard(finra_dix, dix_gex, now_utc=None):
     dix_gex["dixEtfBasketStaleSource"] = finra_dix.get("source")
     dix_gex["dixEtfBasketStaleReason"] = why
     return {"ok": False, "reason": why}
+
+
+def _assemble_finra_dix(dix_gex, csv_fn, oauth_fn, now_utc=None):
+    """v5.49.0 (#114, REVIEW-02): DIX-Proxy (ETF-Korb) bestimmen und in dix_gex ablegen.
+
+    Reihenfolge: (1) FINRA-CSV (csv_fn). (2) Scheitert sie — auch an einer fehlerhaften
+    Datei —, wird der OAuth-Ersatzweg (oauth_fn) versucht. Das ist eine andere Quelle
+    (FINRA Query API), kein Rueckgriff auf eine aeltere CSV-Datei; der CSV-Grund bleibt
+    in dixEtfBasketCsvReason sichtbar. (3) Das Ergebnis beider Wege durchlaeuft
+    _dix_etf_age_guard. (4) Nur ein vollstaendiger, aktueller Korb landet in dixEtfBasket*;
+    sonst dixEtfBasketUnavailableReason (Prompt und Frontend zeigen dann n/v).
+    dix_gex["dix"] (SqueezeMetrics) wird nur befuellt, wenn es leer ist, und dann mit
+    dixSource "<quelle>_fallback" gekennzeichnet (bisheriges Verhalten; der Server-Prompt
+    nennt "dix" nur bei Quelle squeezemetrics, s. generate_daily_snapshot).
+    Rueckgabe: das verwendete finra_dix-Ergebnis."""
+    log.info("  FINRA DIX-Proxy: CSV (Reg SHO Tagesdatei)...")
+    try:
+        finra_dix = csv_fn(DIX_ETF_BASKET)
+    except Exception as _e:
+        finra_dix = {"ok": False, "reason": f"Ausnahme: {str(_e)[:200]}"}
+    if not finra_dix.get("ok"):
+        log.warning(f"  FINRA DIX CSV ohne Ergebnis: {finra_dix.get('reason')} — OAuth-Ersatzweg")
+        dix_gex["dixEtfBasketCsvReason"] = finra_dix.get("reason")
+        try:
+            finra_dix = oauth_fn()
+        except Exception as _e:
+            log.warning(f"  FINRA DIX OAuth2 fehlgeschlagen: {_e}")
+            finra_dix = {"ok": False, "reason": str(_e)[:200]}
+
+    finra_dix = _dix_etf_age_guard(finra_dix, dix_gex, now_utc)
+
+    if finra_dix.get("ok"):
+        dix_gex["dixEtfBasket"]            = finra_dix["dix"]
+        dix_gex["dixEtfBasketSource"]      = finra_dix.get("source", "finra_regsho_csv")
+        dix_gex["dixEtfBasketMethodology"] = finra_dix.get("methodology")
+        dix_gex["dixEtfBasketPerTicker"]   = finra_dix.get("perTicker")
+        dix_gex["dixEtfBasketSize"]        = finra_dix.get("basketSize", 0)
+        dix_gex["dixEtfBasketDate"]        = finra_dix.get("date")
+        if dix_gex.get("dix") is None:
+            dix_gex["dix"] = finra_dix["dix"]
+            dix_gex["dixSource"] = finra_dix.get("source", "finra_regsho_csv") + "_fallback"
+    else:
+        dix_gex["dixEtfBasketUnavailableReason"] = finra_dix.get("reason")
+        for k_src, k_dst in (("sample_keys", "dixEtfBasketDebugSampleKeys"),
+                             ("n_rows", "dixEtfBasketDebugNRows"),
+                             ("raw_sample", "dixEtfBasketDebugRawSample")):
+            if k_src in finra_dix:
+                dix_gex[k_dst] = finra_dix[k_src]
+    return finra_dix
 
 
 def fetch_finra_dix_csv(basket: list = None) -> dict:
@@ -10285,7 +10350,10 @@ def generate_daily_snapshot(master):
             mlines.append(f"Put/Call-Ratio: {_fmt(pcr_d.get('pcr'))} ({pcr_d.get('signal', '—')})")
         # NEU (15.08.2026): DIX/GEX (SqueezeMetrics, SPY-marktweit) - bisher komplett
         # gefehlt, obwohl Rohdaten laengst im master-Dict vorlagen (§5, s.o.).
-        if dix_gex.get("dix") is not None:
+        # v5.49.0 (REVIEW-02): nur bei Quelle SqueezeMetrics (wie Client index.html);
+        # ein FINRA-Ersatzwert in "dix" (dixSource *_fallback) erscheint nicht unter diesem Namen.
+        if (dix_gex.get("dix") is not None and dix_gex.get("source") == "squeezemetrics"
+                and not str(dix_gex.get("dixSource") or "").endswith("_fallback")):
             mlines.append(f"DIX (SqueezeMetrics, SPY-marktweit): {_fmt(dix_gex.get('dix'))}%")
         if dix_gex.get("gex") is not None:
             mlines.append(f"GEX (SqueezeMetrics, Markt-Gamma): {_fmt(dix_gex.get('gex'), 3)} Mrd USD"
@@ -11168,60 +11236,10 @@ def main():
     log.info(f"  Berechne Makro Z-Scores + Perzentile (252T-Kontext)...")
     macro_zscores = calc_macro_zscores(mse_history, pcr, vix_term, vvix_skew_term)
 
-    # ── FINRA DIX (echt, statt SqueezeMetrics/Heuristik) ─────────────────────
-    # v5.34: CSV-Methode (Stufe 2) hat Vorrang — kein OAuth2, volle SP500-Breite
-    log.info(f"  FINRA DIX CSV (Reg SHO Direct Download, v5.34)...")
-    try:
-        # Universum: alle Stock-Ticker aus build_ticker_universe()
-        # v5.49.0 (#114): Korb = SPY/QQQ/IWM/DIA, wie alle Anzeigen ("ETF-Korb").
-        # Bis v5.48.0 wurde das Aktien-Universum uebergeben; wirksam wurde das nie,
-        # weil der CSV-Parser keine Zeile erkannte (s. fetch_finra_dix_csv).
-        finra_dix = fetch_finra_dix_csv(DIX_ETF_BASKET)
-        if not finra_dix.get("ok"):
-            log.warning(f"  FINRA DIX CSV ohne Ergebnis: {finra_dix.get('reason')}")
-    except Exception as _e:
-        log.warning(f"  FINRA DIX CSV fehlgeschlagen: {_e} — Fallback auf OAuth2")
-        finra_dix = {"ok": False, "reason": str(_e)[:200]}
-
-    # Fallback: OAuth2-Version wenn CSV scheitert
-    if not finra_dix.get("ok"):
-        log.info(f"  FINRA DIX OAuth2-Fallback...")
-        try:
-            finra_dix = fetch_finra_dix()
-        except Exception as _e:
-            log.warning(f"  FINRA DIX OAuth2 fehlgeschlagen: {_e}")
-            finra_dix = {"ok": False, "reason": str(_e)[:200]}
-
-    # v5.49.0 (#114): Altersgrenze — ein veralteter Wert wird nicht als aktuell
-    # ausgegeben (Prompt und Frontend pruefen dixEtfBasket != null).
-    finra_dix = _dix_etf_age_guard(finra_dix, dix_gex)
-
-    if finra_dix.get("ok"):
-        # Nicht mehr ueberschreiben: dix_gex["dix"] bleibt der squeezemetrics-
-        # Wert (klassische S&P-500-Methodik, seit 14.08.2026 zuverlaessig). Der
-        # FINRA-ETF-Korb-Wert (strukturell hoeher, andere Basis) wird separat
-        # unter dixEtfBasket* gefuehrt statt "dix" zu ersetzen.
-        # ACHTUNG (14.08.2026): Frontend (axel-scanner/index.html, 8 Stellen)
-        # prueft noch auf dixSource==='finra_regshodaily' fuer die alte ETF-
-        # Korb-Anzeige — Frontend-Anpassung bewusst als eigener Punkt fuer
-        # naechste Session zurueckgestellt, s. Uebergabeprotokoll.
-        dix_gex["dixEtfBasket"]            = finra_dix["dix"]
-        dix_gex["dixEtfBasketSource"]      = finra_dix.get("source", "finra_regsho_csv")
-        dix_gex["dixEtfBasketMethodology"] = finra_dix.get("methodology")
-        dix_gex["dixEtfBasketPerTicker"]   = finra_dix.get("perTicker")
-        dix_gex["dixEtfBasketSize"]        = finra_dix.get("basketSize", 0)
-        dix_gex["dixEtfBasketDate"]        = finra_dix.get("date")
-        if dix_gex.get("dix") is None:
-            dix_gex["dix"] = finra_dix["dix"]
-            dix_gex["dixSource"] = finra_dix.get("source", "finra_regsho_csv") + "_fallback"
-    else:
-        dix_gex["dixEtfBasketUnavailableReason"] = finra_dix.get("reason")
-        if "sample_keys" in finra_dix:
-            dix_gex["dixEtfBasketDebugSampleKeys"] = finra_dix["sample_keys"]
-        if "n_rows" in finra_dix:
-            dix_gex["dixEtfBasketDebugNRows"] = finra_dix["n_rows"]
-        if "raw_sample" in finra_dix:
-            dix_gex["dixEtfBasketDebugRawSample"] = finra_dix["raw_sample"]
+    # ── FINRA DIX-Proxy (ETF-Korb) ───────────────────────────────────────────
+    # v5.49.0 (#114): Ablauf in _assemble_finra_dix() (testbar): CSV -> bei Fehlschlag
+    # OAuth-Ersatzweg -> Aktualitaetspruefung -> Ablage unter dixEtfBasket*.
+    _assemble_finra_dix(dix_gex, fetch_finra_dix_csv, fetch_finra_dix)
 
     # BUGFIX (16.07.2026, Axel-Anfrage): "ETF-Modul-Lösung" statt Einzelfall —
     # vorher nur XLK als Proof-of-Concept. Liste identisch zur bereits
