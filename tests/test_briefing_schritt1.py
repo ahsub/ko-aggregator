@@ -28,7 +28,8 @@ Geprueft (positive UND negative Faelle, Gegenprobe gegen den Vorgaengerstand):
       "vvix: <zahl>"/"skew: <zahl>"-Zeilen, Termstruktur-Zeile, Gates-Zeile wie BASE_REF.
       GEGENPROBE: der Prompt von BASE_REF enthaelt die Fehler (Dict-Dump, "vvix: ").
   T11 Aktive Kopie: generate_daily_snapshot ist die zweite Definition (die geaenderte).
-  T12 OAuth-Ersatzweg entfernt (REVIEW-04): keine Funktion, kein Token-Helfer, keine API-URL.
+  T12 OAuth-Ersatzweg entfernt (REVIEW-04/05): keine Funktion, kein Token-Helfer, keine API-URL,
+      keine FINRA-Zugangsdaten im Workflow market-aggregator.yml.
   T13 Gesamtablauf _assemble_finra_dix (REVIEW-02/03): CSV ok; CSV fehlerhaft -> n/v mit Grund,
       KEIN OAuth-Aufruf (Netzwerksperre); CSV veraltet -> n/v; CSV-Ausnahme -> n/v;
       dix-Ersatz nur bei leerem "dix", gekennzeichnet "_fallback".
@@ -476,6 +477,9 @@ def test_t12_oauth_removed():
     src = open(os.path.join(HERE, "market_aggregator.py"), encoding="utf-8").read()
     assert "api.finra.org" not in src and "ews.fip.finra.org" not in src
     assert hasattr(ma, "fetch_finra_dix_csv")
+    # REVIEW-05: Workflow uebergibt die nicht mehr benoetigten Zugangsdaten nicht mehr
+    wf = open(os.path.join(HERE, ".github", "workflows", "market-aggregator.yml"), encoding="utf-8").read()
+    assert "FINRA_CLIENT_ID" not in wf and "FINRA_CLIENT_SECRET" not in wf
 
 
 # ── T13 ──────────────────────────────────────────────────────────────────────
