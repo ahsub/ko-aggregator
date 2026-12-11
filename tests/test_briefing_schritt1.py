@@ -7,25 +7,33 @@ uiq-tracker #109 (Prompt-Formatierung B5/B8/B12), #114 (DIX ETF-Korb veraltet),
 
 Geprueft (positive UND negative Faelle, Gegenprobe gegen den Vorgaengerstand):
   T1  FINRA-Kopfzeile: Spalten werden per Name gefunden; unbekannte Kopfzeile -> None.
-  T2  fetch_finra_dix_csv mit FINRA-Layout (Date|Symbol|...): ok, Korb 4/4, DIX = Summe/Summe,
-      Datum aus der Datei. GEGENPROBE: die Fassung von BASE_REF liefert fuer dieselbe Datei ok=False.
-  T3  fetch_finra_dix_csv: nur Feiertagsdateien (Kopf+Trailer) -> ok=False mit Grund.
-  T4  Altersgrenze: frisch -> unveraendert; 2026-01-06 am 11.12. -> verworfen, Stale-Felder gesetzt;
-      ohne Datum / Zukunftsdatum -> verworfen; Grenzwert DIX_ETF_MAX_AGE_DAYS -> frisch.
-  T5  Prompt-Zeile DIX: mit Datenstand; veraltet -> n/v mit Datum; nichts -> None.
-  T6  HY-Signal: Niveau ODER relativ (Client-Registry-Schwellen); ohne Z nur Niveau.
-  T7  Prompt-Zeilen HY / Net Liquidity: keine Dict-Dumps, Werte und Datenstand enthalten.
+  T2  fetch_finra_dix_csv mit FINRA-Layout (Date|Symbol|..., Trailer = Anzahl): ok, Korb 4/4,
+      DIX = Summe/Summe, Datum aus der Datei. GEGENPROBE: Fassung BASE_REF liefert ok=False.
+  T2b Datei-Integritaet (REVIEW-01): Korb 1/4 und 3/4, Trailer fehlt/abweichend, uneinheitliches
+      Datum, Datum != Dateiname, Zahlenformat -> jeweils ok=False mit Grund.
+  T3  Trailer 0 (Tag ohne Daten) -> Vortag wird genommen; alle 404 -> ok=False mit Liste;
+      fehlerhafte neueste Datei -> ok=False ohne Rueckgriff auf aeltere Datei.
+  T4  Aktualitaet in NYSE-Handelstagen (Feiertage, Wochenende, Jahreswechsel 2026/27,
+      Liste abgelaufen), Altersgrenze im Aggregat, Stale-Felder; ohne/unlesbares/kuenftiges Datum.
+  T5  Prompt-Zeile DIX: mit Datenstand und Korbgroesse; sonst immer n/v-Zeile (mit Grund/Datum).
+  T6  HY: "signal" bleibt Niveau-Regel; "signal_relative" = Z-Regel des Client-MCM.
+  T7  Prompt-Zeilen HY / Net Liquidity: keine Dict-Dumps, None -> n/v, beide HY-Signale benannt.
+  T7b VVIX/SKEW-Label: immer gesetzt (auch ohne Rohwert), mit Einheit, Z-Score/Perzentil benannt.
   T8  Termstruktur: Baender identisch mit classify_regime_v2 (Gitter 0,90..1,15), Lage VIX/VIX3M.
   T9  INVARIANZ (Runde 2): build_server_market_context + calc_server_strategy_gates liefern auf
       allen Archiv-Snapshots dieselben Faktorwerte, Signale, Summary und Gates wie BASE_REF;
       neu sind nur die Labels von vvix/skew.
   T10 Prompt Ende-zu-Ende (API gemockt) auf Archiv-Snapshots: keine Dict-Dumps, keine
-      "vvix: <zahl>"/"skew: <zahl>"-Zeilen, VVIX/SKEW mit Rohwert, Termstruktur-Zeile vorhanden.
+      "vvix: <zahl>"/"skew: <zahl>"-Zeilen, Termstruktur-Zeile, Gates-Zeile wie BASE_REF.
       GEGENPROBE: der Prompt von BASE_REF enthaelt die Fehler (Dict-Dump, "vvix: ").
   T11 Aktive Kopie: generate_daily_snapshot ist die zweite Definition (die geaenderte).
+  T12 OAuth-Ersatzweg (gemockt): Korb 3/4 -> ok=False; 4/4 -> ok, basketSize 4, proxy True.
 
+Netzwerk: requests.get ist fuer alle Tests durch eine Sperre ersetzt (jeder ungemockte Abruf
+-> Fehler); der Makro-Kalender ist in T9/T10 durch eine feste leere Liste ersetzt.
 Archiv-Snapshots: Umgebungsvariable SNAPSHOT_DIR (Dateien *.json.gz aus uiq-archive
-data/snapshots/). Ohne SNAPSHOT_DIR werden T9/T10 uebersprungen.
+data/snapshots/); SNAPSHOT_EXPECT = erwartete Anzahl (Abweichung -> Fehler). Ohne SNAPSHOT_DIR
+werden T9/T10 als SKIP gemeldet und NICHT als bestanden gezaehlt.
 BASE_REF: Git-Referenz des Vorgaengerstands (Standard e97f059, main vor v5.49.0).
 Lauf: python3 tests/test_briefing_schritt1.py   (oder pytest)
 """
@@ -41,23 +49,74 @@ import market_aggregator as ma
 BASE_REF = os.environ.get("BASE_REF", "e97f059")
 SNAPSHOT_DIR = os.environ.get("SNAPSHOT_DIR", "")
 
+SNAPSHOT_EXPECT = os.environ.get("SNAPSHOT_EXPECT", "")
+
+
+class Skip(Exception):
+    pass
+
+
+def _skip(msg):
+    if "PYTEST_CURRENT_TEST" in os.environ:   # unter pytest: echter Skip
+        import pytest
+        pytest.skip(msg)
+    raise Skip(msg)
+
+
+def _no_network(*a, **k):
+    raise AssertionError(f"ungemockter Netzwerkzugriff: {a[:1]}")
+
+
+_ORIG = (ma.requests.get, ma.requests.post, ma._mcm_load_macro_calendar)
+
+
+def _guard_install():
+    ma.requests.get = _no_network
+    ma.requests.post = _no_network
+    ma._mcm_load_macro_calendar = lambda *a, **k: []
+
+
+def _guard_restore():
+    ma.requests.get, ma.requests.post, ma._mcm_load_macro_calendar = _ORIG
+
+
+try:  # unter pytest: Sperre je Test dieses Moduls, danach Originalzustand
+    import pytest
+
+    @pytest.fixture(autouse=True)
+    def _network_guard():
+        _guard_install()
+        yield
+        _guard_restore()
+except ImportError:
+    pass
+
 FINRA_HEADER = "Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market"
-FINRA_FILE = "\n".join([
-    FINRA_HEADER,
-    "20261210|AAPL|1000|10|3000|B,Q,N",
-    "20261210|DIA|200|0|500|B,Q,N",
-    "20261210|IWM|3000|5|6000|B,Q,N",
-    "20261210|QQQ|5000|50|9000|B,Q,N",
-    "20261210|SPY|8000|80|14000|B,Q,N",
-    "20261210|ZZZZ|1|0|2|Q",
-    "8",
-]) + "\n" + ("\n" * 600)  # > 500 Zeichen wie echte Dateien
+def _finra_file(date, rows, trailer=None):
+    """FINRA-Tagesdatei: Kopfzeile, Datensaetze, Trailer (Standard = Anzahl)."""
+    body = [FINRA_HEADER] + [f"{d or date}|{sym}|{sh}|0|{tot}|B,Q,N" for (sym, sh, tot, d) in rows]
+    t = str(len(rows)) if trailer is None else trailer
+    if t != "":
+        body.append(t)
+    return "\n".join(body) + "\n"
+
+
+ROWS_OK = [("AAPL", 1000, 3000, None), ("DIA", 200, 500, None), ("IWM", 3000, 6000, None),
+           ("QQQ", 5000, 9000, None), ("SPY", 8000, 14000, None), ("ZZZZ", 1, 2, None)]
 
 
 # ── Hilfen ────────────────────────────────────────────────────────────────────
 class _Resp:
     def __init__(self, status, text):
         self.status_code, self.text = status, text
+
+
+def _with_get(mock, fn):
+    ma.requests.get = mock
+    try:
+        return fn()
+    finally:
+        ma.requests.get = _no_network
 
 
 def _mock_get_factory(files_by_date):
@@ -94,11 +153,15 @@ def _base_function(name, occurrence=-1):
 
 def _snapshots():
     if not SNAPSHOT_DIR:
-        return []
+        _skip("SNAPSHOT_DIR nicht gesetzt")
     out = []
     for f in sorted(glob.glob(os.path.join(SNAPSHOT_DIR, "*.json.gz"))):
         with gzip.open(f, "rt", encoding="utf-8") as fh:
             out.append((os.path.basename(f), json.load(fh)))
+    assert out, f"keine Snapshots in {SNAPSHOT_DIR}"
+    if SNAPSHOT_EXPECT:
+        assert len(out) == int(SNAPSHOT_EXPECT), (len(out), SNAPSHOT_EXPECT)
+    print(f"    ({len(out)} Snapshots: {', '.join(n for n, _ in out)})")
     return out
 
 
@@ -144,67 +207,111 @@ def test_t1_finra_columns():
 
 
 # ── T2 ───────────────────────────────────────────────────────────────────────
-def _yesterday_key():
+def _yesterday_key(days=1):
     from datetime import timedelta
-    return (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y%m%d")
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y%m%d")
 
 
 def test_t2_finra_csv_parses_layout_and_base_fails():
-    files = {_yesterday_key(): FINRA_FILE}
-    old_get = ma.requests.get
-    ma.requests.get = _mock_get_factory(files)
-    try:
-        r = ma.fetch_finra_dix_csv(ma.DIX_ETF_BASKET)
-        base_fn, base_ns = _base_function("fetch_finra_dix_csv")
-        base_ns["requests"].get = _mock_get_factory(files)
-        r_base = base_fn(["SPY", "QQQ", "IWM", "DIA"])
-    finally:
-        ma.requests.get = old_get
+    y = _yesterday_key()
+    # > 500 Zeichen wie echte Dateien (die BASE_REF-Fassung verlangt das fuer den Download)
+    filler = [(f"F{chr(65 + i // 26)}{chr(65 + i % 26)}", 1, 3, None) for i in range(40)]
+    files = {y: _finra_file(y, ROWS_OK + filler)}
+    assert len(files[y]) > 500
+    r = _with_get(_mock_get_factory(files), lambda: ma.fetch_finra_dix_csv(ma.DIX_ETF_BASKET))
+    base_fn, base_ns = _base_function("fetch_finra_dix_csv")
+    r_base = _with_get(_mock_get_factory(files), lambda: base_fn(["SPY", "QQQ", "IWM", "DIA"]))
     assert r["ok"] is True, r
     assert r["basketSize"] == 4 and r["basket"] == ["DIA", "IWM", "QQQ", "SPY"]
     exp = round((200 + 3000 + 5000 + 8000) / (500 + 6000 + 9000 + 14000) * 100, 2)
     assert r["dix"] == exp, (r["dix"], exp)
-    assert r["date"] == "2026-12-10"          # aus der Datei, nicht aus dem Dateinamen
-    assert r["source"] == "finra_regsho_csv"
-    assert "dollar" not in r["methodology"].lower()
+    assert r["date"] == f"{y[:4]}-{y[4:6]}-{y[6:]}"
+    assert r["source"] == "finra_regsho_csv" and r["proxy"] is True
+    assert "volumengewichtet" in r["methodology"] and "dollar" not in r["methodology"].lower()
     # Gegenprobe: Vorgaengerstand erkennt keine Zeile
     assert r_base["ok"] is False and "Keine Universum-Ticker" in r_base["reason"], r_base
 
 
+def test_t2b_finra_file_integrity():
+    d = "20261210"
+    P = lambda txt: ma._parse_finra_cnms(txt, ma.DIX_ETF_BASKET, d)
+    assert P(_finra_file(d, ROWS_OK))["status"] == "ok"
+    only_spy = [r for r in ROWS_OK if r[0] in ("SPY", "AAPL")]
+    r = P(_finra_file(d, only_spy))
+    assert r["status"] == "error" and "Korb unvollstaendig" in r["reason"] and "QQQ" in r["reason"]
+    three = [r for r in ROWS_OK if r[0] != "DIA"]
+    r = P(_finra_file(d, three))
+    assert r["status"] == "error" and "['DIA']" in r["reason"]
+    r = P(_finra_file(d, ROWS_OK, trailer=""))           # Trailer fehlt
+    assert r["status"] == "error" and "Trailer" in r["reason"]
+    r = P(_finra_file(d, ROWS_OK, trailer="99"))         # Trailer abweichend (abgeschnitten)
+    assert r["status"] == "error" and "unvollstaendig" in r["reason"]
+    r = P(_finra_file(d, ROWS_OK[:-1] + [("ZZZZ", 1, 2, "20261209")]))   # uneinheitliches Datum
+    assert r["status"] == "error" and "Datum" in r["reason"]
+    r = ma._parse_finra_cnms(_finra_file(d, ROWS_OK), ma.DIX_ETF_BASKET, "20261211")  # != Dateiname
+    assert r["status"] == "error" and "Datum" in r["reason"]
+    r = P(_finra_file(d, [("SPY", "x", 1, None)] + ROWS_OK[1:5]))
+    assert r["status"] == "error" and "Zahlenformat" in r["reason"]
+    r = P("Symbol|Foo\n0\n")
+    assert r["status"] == "error" and "Kopfzeile" in r["reason"]
+    assert P(_finra_file(d, []))["status"] == "empty"      # Kopfzeile + Trailer 0
+
+
 # ── T3 ───────────────────────────────────────────────────────────────────────
-def test_t3_finra_csv_holiday_only():
-    old_get = ma.requests.get
-    ma.requests.get = _mock_get_factory({})  # alle 404
-    try:
-        r = ma.fetch_finra_dix_csv(ma.DIX_ETF_BASKET)
-    finally:
-        ma.requests.get = old_get
-    assert r["ok"] is False and "nicht verfügbar" in r["reason"]
+def test_t3_finra_csv_holiday_and_failures():
+    y1, y2 = _yesterday_key(1), _yesterday_key(2)
+    # gestern Tag ohne Daten (Trailer 0) -> vorgestern
+    files = {y1: _finra_file(y1, []), y2: _finra_file(y2, ROWS_OK)}
+    r = _with_get(_mock_get_factory(files), lambda: ma.fetch_finra_dix_csv())
+    assert r["ok"] is True and r["date"] == f"{y2[:4]}-{y2[4:6]}-{y2[6:]}", r
+    # alle 404
+    r = _with_get(_mock_get_factory({}), lambda: ma.fetch_finra_dix_csv())
+    assert r["ok"] is False and "nicht verfügbar" in r["reason"] and "HTTP 404" in r["reason"]
+    # neueste Datei fehlerhaft -> ok=False, kein Rueckgriff auf vorgestern
+    files = {y1: _finra_file(y1, ROWS_OK, trailer="3"), y2: _finra_file(y2, ROWS_OK)}
+    r = _with_get(_mock_get_factory(files), lambda: ma.fetch_finra_dix_csv())
+    assert r["ok"] is False and y1 in r["reason"] and "unvollstaendig" in r["reason"], r
 
 
 # ── T4 ───────────────────────────────────────────────────────────────────────
-def test_t4_age_guard():
-    now = datetime(2026, 12, 11, 4, 15, tzinfo=timezone.utc)
+def _utc(y, m, d, h=4, mi=15):
+    return datetime(y, m, d, h, mi, tzinfo=timezone.utc)
+
+
+def test_t4_staleness_trading_days():
+    S = ma._dix_etf_staleness
+    assert ma.DIX_ETF_MAX_MISSED_SESSIONS == 1
+    fri = _utc(2026, 12, 11)
+    assert S("2026-12-10", fri) == (0, None)
+    assert S("2026-12-09", fri) == (1, None)                     # eine Sitzung verpasst: toleriert
+    assert S("2026-12-08", fri)[1].startswith("veraltet")       # zwei verpasst
+    assert S("2026-01-06", fri)[1].startswith("veraltet")       # Fall vom 11.12.2026
+    assert S("2026-12-11", fri) == (0, None)                    # gleicher Tag (Abendlauf)
+    assert S("2026-12-11", _utc(2026, 12, 14)) == (0, None)     # Mo frueh, Freitagsdatei
+    assert S("2026-11-25", _utc(2026, 11, 27)) == (0, None)     # Thanksgiving dazwischen
+    assert S("2026-12-24", _utc(2026, 12, 28)) == (0, None)     # Weihnachten + Wochenende
+    assert S("2026-12-31", _utc(2027, 1, 4)) == (0, None)       # Jahreswechsel, 01.01.2027 Fr
+    assert S("2026-12-30", _utc(2027, 1, 4)) == (1, None)
+    assert S("2026-12-29", _utc(2027, 1, 4))[1].startswith("veraltet")
+    assert S("2028-12-22", _utc(2028, 12, 26))[0] == 0         # 25.12.2028 Feiertag (Mo)
+    # nach Ablauf der Liste zaehlt jeder Werktag (25.12.2029 waere sonst Feiertag)
+    assert S("2029-12-21", _utc(2029, 12, 26))[0] == 2
+    for bad in (None, "", "12/10/2026"):
+        assert S(bad, fri)[1] is not None, bad
+    assert "Zukunft" in S("2026-12-12", fri)[1]
+
+
+def test_t4b_age_guard():
+    now = _utc(2026, 12, 11)
     fresh = {"ok": True, "dix": 55.1, "date": "2026-12-10", "source": "finra_regsho_csv"}
     dg = {}
     assert ma._dix_etf_age_guard(dict(fresh), dg, now) == fresh and dg == {}
-    # Grenzwert: genau DIX_ETF_MAX_AGE_DAYS -> frisch
-    edge = dict(fresh, date="2026-12-06")
-    assert ma.DIX_ETF_MAX_AGE_DAYS == 5
-    assert ma._dix_etf_age_guard(dict(edge), {}, now)["ok"] is True
-    # Fall vom 11.12.2026: Stand 2026-01-06
     stale = {"ok": True, "dix": 57.38, "date": "2026-01-06", "source": "finra_regshodaily"}
     dg = {}
     r = ma._dix_etf_age_guard(dict(stale), dg, now)
-    assert r["ok"] is False and "2026-01-06" in r["reason"]
-    assert dg == {"dixEtfBasketStaleValue": 57.38, "dixEtfBasketStaleDate": "2026-01-06",
-                  "dixEtfBasketStaleSource": "finra_regshodaily"}
-    # einen Tag ueber der Grenze
-    assert ma._dix_etf_age_guard(dict(fresh, date="2026-12-05"), {}, now)["ok"] is False
-    # ohne Datum / unlesbar / Zukunft -> verworfen
-    for d in (None, "", "12/10/2026", "2026-12-12"):
-        assert ma._dix_etf_age_guard(dict(fresh, date=d), {}, now)["ok"] is False, d
-    # nicht-ok bleibt unveraendert
+    assert r["ok"] is False and r["reason"].startswith("veraltet")
+    assert dg["dixEtfBasketStaleValue"] == 57.38 and dg["dixEtfBasketStaleDate"] == "2026-01-06"
+    assert dg["dixEtfBasketStaleSource"] == "finra_regshodaily" and dg["dixEtfBasketStaleReason"]
     nok = {"ok": False, "reason": "x"}
     assert ma._dix_etf_age_guard(nok, {}, now) is nok
 
@@ -212,47 +319,61 @@ def test_t4_age_guard():
 # ── T5 ───────────────────────────────────────────────────────────────────────
 def test_t5_prompt_line_dix():
     l = ma._prompt_line_dix_etf({"dixEtfBasket": 55.1, "dixEtfBasketSource": "finra_regsho_csv",
-                                 "dixEtfBasketDate": "2026-12-10"})
-    assert "Stand 2026-12-10" in l and "55.1%" in l and "SPY/QQQ/IWM/DIA" in l
-    l = ma._prompt_line_dix_etf({"dixEtfBasketStaleDate": "2026-01-06", "dixEtfBasketStaleValue": 57.38})
-    assert "n/v" in l and "2026-01-06" in l and "57.38" not in l
-    assert ma._prompt_line_dix_etf({}) is None
-    assert ma._prompt_line_dix_etf(None) is None
+                                 "dixEtfBasketDate": "2026-12-10", "dixEtfBasketSize": 4,
+                                 "dixEtfBasketPerTicker": {k: {} for k in ("SPY", "QQQ", "IWM", "DIA")}})
+    assert "Stand 2026-12-10" in l and "55.1%" in l and "DIA/IWM/QQQ/SPY" in l and "4 ETFs" in l
+    assert "DIX-Proxy" in l and "Off-Exchange" in l
+    l = ma._prompt_line_dix_etf({"dixEtfBasketStaleDate": "2026-01-06", "dixEtfBasketStaleValue": 57.38,
+                                 "dixEtfBasketStaleReason": "veraltet (230 Handelstage seit 2026-01-06)"})
+    assert "n/v" in l and "2026-01-06" in l and "57.38" not in l and "veraltet" in l
+    l = ma._prompt_line_dix_etf({"dixEtfBasketUnavailableReason": "Korb unvollstaendig ['SPY']"})
+    assert l.startswith("DIX (ETF-Korb): n/v") and "Korb unvollstaendig" in l
+    assert ma._prompt_line_dix_etf({}).startswith("DIX (ETF-Korb): n/v")
+    assert ma._prompt_line_dix_etf(None).startswith("DIX (ETF-Korb): n/v")
 
 
 # ── T6 ───────────────────────────────────────────────────────────────────────
 def test_t6_hy_signal():
-    # Befund B5: 3,65 %, Z +2,69 -> bisher "normal"
-    assert ma._hy_signal_level(3.65) == "normal"
+    # Befund B5: 3,65 %, Z +2,69
+    assert ma._hy_signal_level(3.65) == "normal"       # Niveau-Regel unveraendert
+    assert ma._hy_signal_level(4.5) == "erhöht" and ma._hy_signal_level(5.2) == "STRESS"
     assert ma._hy_signal_relative(2.69) == "STRESS"
-    assert ma._hy_signal_combined(3.65, 2.69) == "STRESS"
-    assert ma._hy_signal_combined(3.65, 1.0) == "erhöht"
-    assert ma._hy_signal_combined(3.65, 0.49) == "normal"
-    assert ma._hy_signal_combined(3.65, 0.5) == "erhöht"      # Grenze inklusive (zgte)
-    assert ma._hy_signal_combined(3.65, 1.5) == "STRESS"      # Grenze inklusive (zgte)
-    assert ma._hy_signal_combined(5.2, -1.0) == "STRESS"      # Niveau schlaegt relativ
-    assert ma._hy_signal_combined(4.5, None) == "erhöht"      # ohne Z nur Niveau
+    assert ma._hy_signal_relative(1.5) == "STRESS" and ma._hy_signal_relative(1.4999) == "erhöht"
+    assert ma._hy_signal_relative(0.5) == "erhöht" and ma._hy_signal_relative(0.4999) == "normal"
     assert ma._hy_signal_relative(None) is None
-    # Schwellen = Client-Registry ko-indicators.json hy_spread
-    assert ma._hy_signal_relative(1.4999) == "erhöht" and ma._hy_signal_relative(0.4999) == "normal"
+    assert not hasattr(ma, "_hy_signal_combined")      # kein kombiniertes Feld (REVIEW-01 Punkt 3)
+    # Schwellen = Client-Registry ko-indicators.json hy_spread (risk zgte 1.5, caution zgte 0.5)
+    src = open(os.path.join(HERE, "market_aggregator.py"), encoding="utf-8").read()
+    blk = src[src.index('result["hy_spread"] = {'):src.index('result["hy_spread"] = {') + 1500]
+    assert '"signal":          _hy_signal_level(' in blk and '"signal_relative": _hy_signal_relative(z)' in blk
 
 
 # ── T7 ───────────────────────────────────────────────────────────────────────
 def test_t7_prompt_lines_hy_netliq():
     hy = {"label": "ICE BofA US High Yield Spread (%)", "current": 3.65, "date": "2026-12-09",
-          "zscore": 2.69, "percentile": 98, "n_obs": 298, "signal": "STRESS",
-          "signal_level": "normal", "signal_relative": "STRESS", "ok": True}
+          "zscore": 2.69, "percentile": 98, "n_obs": 298, "signal": "normal",
+          "signal_relative": "STRESS", "ok": True}
     l = ma._prompt_line_hy(hy)
     assert "{" not in l and "3.65 %" in l and "+2.69" in l and "Perzentil 98" in l
-    assert "Stand 2026-12-09" in l and "→ STRESS" in l and "Niveau: normal" in l
-    # Altdaten ohne signal_level/relative (Snapshots vor v5.49.0)
-    l2 = ma._prompt_line_hy({k: v for k, v in hy.items() if not k.startswith("signal_")} | {"signal": "normal"})
-    assert "{" not in l2 and "→ normal" in l2 and "Niveau" not in l2
+    assert "Stand 2026-12-09" in l
+    assert "Niveau-Signal: normal; relative Lage (Z-Regel wie MCM): STRESS" in l
+    l2 = ma._prompt_line_hy(dict(hy, percentile=None, signal_relative=None))
+    assert "Perzentil n/v" in l2 and "None" not in l2 and "relative Lage" not in l2
     assert ma._prompt_line_hy({"ok": False}) == "HY-Spread: n/v"
     nl = {"current": 5872.9, "trend_4w": 82.2, "date": "2026-12-09", "signal": "EXPANDIEREND", "ok": True}
     l = ma._prompt_line_net_liquidity(nl)
     assert "{" not in l and "5872.9 Mrd USD" in l and "+82.2" in l and "EXPANDIEREND" in l
+    assert "None" not in ma._prompt_line_net_liquidity(dict(nl, date=None, signal=None))
     assert ma._prompt_line_net_liquidity(None) == "Net Liquidity (Fed): n/v"
+
+
+def test_t7b_vvix_skew_labels():
+    l = ma._mcm_label_zp("VVIX", {"current": 115.52, "zscore": 1.86, "percentile": 94, "n_days": 178}, "Z-Score")
+    assert l == "VVIX: 115.52 Indexpunkte (Z-Score +1.86, Perzentil 94, 178 Tage; Signal aus Z-Score)"
+    l = ma._mcm_label_zp("SKEW", {"zscore": -0.81, "percentile": 21}, "Perzentil")   # ohne Rohwert
+    assert l.startswith("SKEW: Indexstand n/v (Z-Score -0.81, Perzentil 21")
+    ctx = ma.build_server_market_context({"market": {"zscores": {"vvix": {"zscore": 1.86, "percentile": 94}}}})
+    assert ctx["factors"]["vvix"]["value"] == 1.86 and ctx["factors"]["vvix"]["label"].startswith("VVIX: Indexstand n/v")
 
 
 # ── T8 ───────────────────────────────────────────────────────────────────────
@@ -281,9 +402,6 @@ def _ctx_core(ctx):
 
 def test_t9_invariance_context_and_gates():
     snaps = _snapshots()
-    if not snaps:
-        print("    (T9 uebersprungen: SNAPSHOT_DIR nicht gesetzt)")
-        return
     base_ctx, _ = _base_function("build_server_market_context")
     base_gates, _ = _base_function("calc_server_strategy_gates")
     for name, master in snaps:
@@ -299,17 +417,14 @@ def test_t9_invariance_context_and_gates():
         assert changed <= {"vvix", "skew"}, (name, changed)
         zs = master["market"]["zscores"]
         if "vvix" in new["factors"]:
-            assert new["factors"]["vvix"]["label"].startswith(f"VVIX: {zs['vvix']['current']} ")
+            assert new["factors"]["vvix"]["label"].startswith(f"VVIX: {zs['vvix']['current']} Indexpunkte")
         if "skew" in new["factors"]:
-            assert new["factors"]["skew"]["label"].startswith(f"SKEW: {zs['skew']['current']} ")
+            assert new["factors"]["skew"]["label"].startswith(f"SKEW: {zs['skew']['current']} Indexpunkte")
 
 
 # ── T10 ──────────────────────────────────────────────────────────────────────
 def test_t10_prompt_end_to_end():
     snaps = _snapshots()
-    if not snaps:
-        print("    (T10 uebersprungen: SNAPSHOT_DIR nicht gesetzt)")
-        return
     base_gen, _ = _base_function("generate_daily_snapshot")
     for name, master in snaps:
         p_new = _capture_prompt(ma.generate_daily_snapshot, master)
@@ -323,6 +438,7 @@ def test_t10_prompt_end_to_end():
         dg = master["market"].get("dixGex") or {}
         if dg.get("dixEtfBasket") is not None:
             assert f"Stand {dg.get('dixEtfBasketDate')}" in p_new, name
+        assert re.search(r"^(DIX-Proxy \(ETF-Korb|DIX \(ETF-Korb\): n/v)", p_new, re.M), name
         # Gegenprobe Vorgaengerstand: Fehler sichtbar
         assert "{'" in p_old and re.search(r"^vvix: -?\d", p_old, re.M), name
         # Gates-Zeile unveraendert
@@ -339,18 +455,54 @@ def test_t11_active_copy():
     assert ma.generate_daily_snapshot.__code__.co_firstlineno == lines[1]
 
 
+# ── T12 ──────────────────────────────────────────────────────────────────────
+class _JResp:
+    def __init__(self, rows):
+        self.status_code, self._rows, self.headers, self.text = 200, rows, {"Record-Total": str(len(rows))}, ""
+    def json(self):
+        return self._rows
+
+
+def test_t12_oauth_basket_complete():
+    def rows(syms):
+        return [{"securitiesInformationProcessorSymbolIdentifier": s, "shortParQuantity": 10,
+                 "totalParQuantity": 20, "tradeReportDate": "2026-12-10"} for s in syms]
+    env_old = {k: os.environ.get(k) for k in ("FINRA_CLIENT_ID", "FINRA_CLIENT_SECRET")}
+    tok_old = ma._finra_get_token
+    os.environ["FINRA_CLIENT_ID"] = os.environ["FINRA_CLIENT_SECRET"] = "test-dummy"
+    ma._finra_get_token = lambda *a, **k: "dummy"
+    try:
+        r3 = _with_get(lambda *a, **k: _JResp(rows(["SPY", "QQQ", "IWM"])), ma.fetch_finra_dix)
+        r4 = _with_get(lambda *a, **k: _JResp(rows(["SPY", "QQQ", "IWM", "DIA"])), ma.fetch_finra_dix)
+    finally:
+        ma._finra_get_token = tok_old
+        for k, v in env_old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    assert r3["ok"] is False and "Korb unvollstaendig" in r3["reason"], r3
+    assert r4["ok"] is True and r4["basketSize"] == 4 and r4["proxy"] is True and r4["date"] == "2026-12-10", r4
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_t")]
-    fails = 0
+    fails = skips = 0
     for t in tests:
+        _guard_install()
         try:
             t()
             print(f"OK    {t.__name__}")
+        except Skip as e:
+            skips += 1
+            print(f"SKIP  {t.__name__}: {e}")
         except AssertionError as e:
             fails += 1
             print(f"FAIL  {t.__name__}: {e}")
         except Exception as e:
             fails += 1
             print(f"ERROR {t.__name__}: {type(e).__name__}: {e}")
-    print(f"\n{len(tests) - fails}/{len(tests)} bestanden")
+        finally:
+            _guard_restore()
+    print(f"\n{len(tests) - fails - skips}/{len(tests)} bestanden, {skips} uebersprungen, {fails} Fehler")
     sys.exit(1 if fails else 0)
