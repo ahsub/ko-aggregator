@@ -14,12 +14,23 @@ Geprueft:
   S1  R-Paritaet: _reference_trading_day == referenceTradingDay() aus ko-watchdog.js (per node
       ausgefuehrt) fuer jede halbe Stunde 15.12.2025–15.01.2029 plus Minutengrenzen 21:29/21:30
       an allen Feiertagen; Feiertagsliste, Gueltigkeitsende und Stichzeit textgleich.
+  S1b Frische-Aequivalenz (REVIEW-01 3.2): Fuer Pruefzeit t und Erzeugungszeit g <= t gilt
+      "Watchdog nennt den Master frisch" (g >= R_wd(t) T21:30Z, R_wd per node) genau dann,
+      wenn der kanonische Tag des Laufs R(g) >= R_wd(t) ist — beide Seiten nutzen dieselbe
+      Zeitgrenze, nur aus verschiedenen Zeitpunkten.
   S2  Validierung: zulaessiger Lauf ohne Gruende; je Fehlerfall genau der erwartete Grund
-      (Briefing fehlt/leer, generated unlesbar, last_trading_day != R, D26-SPY).
-  S3  Ablauf mit simuliertem KV: erster Lauf kanonisch (+ Lese-Schluessel), zweiter -> late,
-      kanonisch byte-gleich; unzulaessig -> rejected, kanonisch frei, dann zulaessig -> kanonisch;
-      KV-Lesefehler -> rejected, nichts Kanonisches geschrieben; Schreibfehler kanonisch ->
-      Lese-Schluessel unveraendert; Reparatur des Lese-Schluessels mit kanonischem Inhalt.
+      (Briefing fehlt/leer, generated unlesbar oder mit Sekundenbruchteilen, last_trading_day != R,
+      D26-SPY True, SPY-Diagnose None, Diagnose fehlt, Flags LAST_ROW_INCOMPLETE /
+      LABEL_AHEAD_OF_TICKER_DATA).
+  S3  Ablauf mit simuliertem KV: erster Lauf kanonisch (+ Lese-Schluessel), weitere -> je eigener
+      late-Schluessel, kanonisch byte-gleich; unzulaessige -> je eigener rejected-Schluessel;
+      KV-Lesefehler -> rejected; Schreibfehler kanonisch -> Lese-Schluessel unveraendert;
+      Schreibfehler late/rejected im Status sichtbar; Reparatur nur mit kanonischem Inhalt.
+  S3b Lese-Schluessel nur vorwaerts (REVIEW-01 2.1): verspaeteter Erstlauf fuer aelteren Tag
+      wird kanonisch fuer diesen Tag, Lese-Schluessel bleibt beim neueren Tag; Altbestand ohne
+      briefingMeta wird ueber 'generated' eingeordnet; Lesefehler Lese-Schluessel -> unveraendert.
+  S3c Veraltete Negativ-Lesesicht: kanonischer Schluessel 404, Lese-Schluessel traegt R
+      kanonisch -> late, kein zweites Kanonisch.
   S4  Zeitachse 10.–14.12.2026 (Do 22:00, Fr 10:13 verspaetet, Fr 22:00, Sa 04:15, So 04:15,
       Mo 22:00): Rollen, Schluessel, Lese-Schluessel. GEGENPROBE: Modell der bisherigen
       Stunden-Regel (e97f059, main()) ueberschreibt den Lese-Schluessel am Fr 10:13 mit dem
@@ -125,10 +136,32 @@ def test_s1_reference_day_parity_with_watchdog():
     assert ma._reference_trading_day(_utc(2026, 11, 27, 4, 15)) == "2026-11-25"   # nach Thanksgiving
 
 
+def test_s1b_freshness_equivalence():
+    checks, gens = [], []
+    t = _utc(2026, 11, 20, 0)
+    while t < _utc(2027, 1, 10, 0):
+        for back_h in (0, 1, 3, 7, 13, 26, 50, 75):
+            checks.append(t)
+            gens.append(t - timedelta(hours=back_h, minutes=7))
+        t += timedelta(hours=1, minutes=37)
+    js = _js_reference_days([_iso(x) for x in checks])["days"]
+    bad = []
+    for tc, g, rwd in zip(checks, gens, js):
+        fresh_wd = _iso(g) >= f"{rwd}T21:30:00Z"
+        fresh_py = ma._reference_trading_day(g) >= rwd
+        if fresh_wd != fresh_py:
+            bad.append((_iso(tc), _iso(g), rwd))
+    assert not bad, bad[:5]
+    print(f"    ({len(checks)} Paare Pruefzeit/Erzeugungszeit)")
+
+
 # ── S2 ───────────────────────────────────────────────────────────────────────
-def _master(gen, ltd, spy_incomplete=False):
-    return {"meta": {"generated": gen, "last_trading_day": ltd,
-                     "data_integrity": {"lastRowIncomplete": {"spy": spy_incomplete}}}}
+def _master(gen, ltd, spy_incomplete=False, flags=(), schema="data_integrity/1", di=True):
+    m = {"meta": {"generated": gen, "last_trading_day": ltd}}
+    if di:
+        m["meta"]["data_integrity"] = {"schema": schema, "flags": list(flags),
+                                       "lastRowIncomplete": {"spy": spy_incomplete}}
+    return m
 
 
 SNAP_OK = {"ok": True, "briefing": "Text", "generated": None}
@@ -145,12 +178,19 @@ def test_s2_validation():
         (SNAP_OK, _master("2026-12-11T20:00:00Z", R), "vor Handelsschluss"),
         (SNAP_OK, _master("2026-12-11T22:05:00Z", "2026-12-12"), "letzter Handelstag"),
         (SNAP_OK, _master("2026-12-11T22:05:00Z", None), "letzter Handelstag"),
-        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, spy_incomplete=True), "D26"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, spy_incomplete=True), "SPY-Tageszeile unvollstaendig"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, spy_incomplete=None), "SPY-Diagnose fehlt"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, di=False), "Diagnose fehlt"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, schema=None), "Diagnose fehlt"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, flags=["LAST_ROW_INCOMPLETE"]), "LAST_ROW_INCOMPLETE"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, flags=["LABEL_AHEAD_OF_TICKER_DATA"]), "LABEL_AHEAD"),
+        (SNAP_OK, _master("2026-12-11T22:05:00.123Z", R), "unlesbar"),
     ]
     for snap, mm, expect in cases:
         r = ma._briefing_validation(snap, mm, R)
         assert len(r) == 1 and expect in r[0], (expect, r)
-    assert ma._parse_iso_utc("2026-12-11T22:05:00.123Z") is not None
+    assert ma._parse_iso_utc("2026-12-11T22:05:00.123Z") is None      # wie isIsoUtc() im Watchdog
+    assert ma._parse_iso_utc("2026-12-11T22:05:00Z") is not None
 
 
 # ── S3 ───────────────────────────────────────────────────────────────────────
@@ -181,52 +221,107 @@ def _snap(text):
     return {"ok": True, "briefing": text}
 
 
+def _only(kv, prefix):
+    return sorted(k for k in kv.d if k.startswith(prefix))
+
+
 def test_s3_publish_rules():
     R = "2026-12-11"
     kv = FakeKV()
     r = _pub(kv, _snap("A"), _master("2026-12-11T22:05:00Z", R))
-    assert r["role"] == "canonical" and r["key"] == f"daily_market_snapshot:{R}" and r["readerWritten"]
+    assert r["role"] == "canonical" and r["key"] == f"daily_market_snapshot:{R}" and r["reader"] is True
     canon = kv.d[f"daily_market_snapshot:{R}"]
     assert kv.d["daily_market_snapshot"] == canon
     bm = json.loads(canon)["briefingMeta"]
     assert bm == {"referenceDay": R, "role": "canonical", "canonicalKey": f"daily_market_snapshot:{R}",
                   "runGenerated": "2026-12-11T22:05:00Z", "reasons": []}
-    # zweiter Lauf (bessere Daten) -> late, kanonisch und Lese-Schluessel byte-gleich
-    r = _pub(kv, _snap("B besser"), _master("2026-12-12T04:15:00Z", R))
-    assert r["role"] == "late" and r["key"] == f"daily_market_snapshot:late:{R}"
+    # zwei weitere Laeufe (bessere Daten) -> je eigener late-Schluessel; kanonisch byte-gleich
+    r1 = _pub(kv, _snap("B"), _master("2026-12-12T04:15:00Z", R))
+    r2 = _pub(kv, _snap("C"), _master("2026-12-13T04:15:00Z", R))
+    assert r1["role"] == r2["role"] == "late" and r1["written"] and r2["written"]
+    assert r1["key"] == f"daily_market_snapshot:late:{R}:20261212T041500Z"
+    assert r2["key"] == f"daily_market_snapshot:late:{R}:20261213T041500Z"
+    assert [json.loads(kv.d[k])["briefing"] for k in _only(kv, f"daily_market_snapshot:late:{R}:")] == ["B", "C"]
     assert kv.d[f"daily_market_snapshot:{R}"] == canon and kv.d["daily_market_snapshot"] == canon
-    assert json.loads(kv.d[f"daily_market_snapshot:late:{R}"])["briefing"] == "B besser"
-    assert "readerRepaired" not in r
+    assert r1["reader"] == "unchanged"
+    # GITHUB_RUN_ID wird angehaengt
+    os.environ["GITHUB_RUN_ID"] = "4242"
+    try:
+        r3 = _pub(kv, _snap("D"), _master("2026-12-13T04:15:00Z", R))
+    finally:
+        os.environ.pop("GITHUB_RUN_ID", None)
+    assert r3["key"] == f"daily_market_snapshot:late:{R}:20261213T041500Z-4242"
 
-    # unzulaessig zuerst -> rejected, danach zulaessig -> kanonisch
+    # unzulaessige Laeufe -> je eigener rejected-Schluessel, danach zulaessig -> kanonisch
     kv = FakeKV()
-    r = _pub(kv, {"ok": False, "reason": "exception: x"}, _master("2026-12-11T22:05:00Z", R))
-    assert r["role"] == "rejected" and f"daily_market_snapshot:{R}" not in kv.d and "daily_market_snapshot" not in kv.d
-    r = _pub(kv, _snap("C"), _master("2026-12-12T04:15:00Z", R))
-    assert r["role"] == "canonical" and json.loads(kv.d["daily_market_snapshot"])["briefing"] == "C"
+    a = _pub(kv, {"ok": False, "reason": "exception: x"}, _master("2026-12-11T22:05:00Z", R))
+    b = _pub(kv, _snap("x"), _master("2026-12-12T04:15:00Z", R, flags=["LAST_ROW_INCOMPLETE"]))
+    assert a["role"] == b["role"] == "rejected" and a["key"] != b["key"]
+    assert len(_only(kv, f"daily_market_snapshot:rejected:{R}:")) == 2
+    assert f"daily_market_snapshot:{R}" not in kv.d and "daily_market_snapshot" not in kv.d
+    r = _pub(kv, _snap("E"), _master("2026-12-12T10:13:00Z", R))
+    assert r["role"] == "canonical" and json.loads(kv.d["daily_market_snapshot"])["briefing"] == "E"
 
     # KV-Lesefehler -> rejected, nichts Kanonisches
     kv = FakeKV(); kv.read_error.add(f"daily_market_snapshot:{R}")
-    r = _pub(kv, _snap("D"), _master("2026-12-11T22:05:00Z", R))
+    r = _pub(kv, _snap("F"), _master("2026-12-11T22:05:00Z", R))
     assert r["role"] == "rejected" and "KV-Pruefung" in r["reasons"][0]
-    assert kv.writes == [f"daily_market_snapshot:rejected:{R}"]
+    assert kv.writes == [f"daily_market_snapshot:rejected:{R}:20261211T220500Z"]
 
     # Schreibfehler kanonisch -> Lese-Schluessel unveraendert
     kv = FakeKV(); kv.d["daily_market_snapshot"] = json.dumps({"alt": 1})
     kv.write_fail.add(f"daily_market_snapshot:{R}")
-    r = _pub(kv, _snap("E"), _master("2026-12-11T22:05:00Z", R))
+    r = _pub(kv, _snap("G"), _master("2026-12-11T22:05:00Z", R))
     assert r["role"] == "write_failed" and json.loads(kv.d["daily_market_snapshot"]) == {"alt": 1}
 
-    # Reparatur: kanonisch vorhanden, Lese-Schluessel traegt Vortag -> kanonischer Inhalt (nicht dieser Lauf)
+    # Schreibfehler late/rejected im Status sichtbar
     kv = FakeKV()
-    _pub(kv, _snap("F"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
+    _pub(kv, _snap("H"), _master("2026-12-11T22:05:00Z", R))
+    kv.write_fail.add(f"daily_market_snapshot:late:{R}:20261212T041500Z")
+    kv.write_fail.add(f"daily_market_snapshot:rejected:{R}:20261212T051500Z")
+    assert _pub(kv, _snap("I"), _master("2026-12-12T04:15:00Z", R))["written"] is False
+    assert _pub(kv, _snap(""), _master("2026-12-12T05:15:00Z", R))["written"] is False
+
+    # Reparatur: kanonisch vorhanden, Lese-Schluessel traegt Vortag -> kanonischer Inhalt
+    kv = FakeKV()
+    _pub(kv, _snap("J"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
     kv.write_fail.add("daily_market_snapshot")
-    _pub(kv, _snap("G"), _master("2026-12-11T22:05:00Z", R))       # kanonisch R, Lese-Schluessel scheitert
+    _pub(kv, _snap("K"), _master("2026-12-11T22:05:00Z", R))
     assert json.loads(kv.d["daily_market_snapshot"])["briefingMeta"]["referenceDay"] == "2026-12-10"
     kv.write_fail.clear()
-    r = _pub(kv, _snap("H"), _master("2026-12-12T04:15:00Z", R))
-    assert r["role"] == "late" and r.get("readerRepaired") is True
-    assert json.loads(kv.d["daily_market_snapshot"])["briefing"] == "G"
+    r = _pub(kv, _snap("L"), _master("2026-12-12T04:15:00Z", R))
+    assert r["role"] == "late" and r["reader"] is True
+    assert json.loads(kv.d["daily_market_snapshot"])["briefing"] == "K"
+
+
+def test_s3b_reader_only_forward():
+    kv = FakeKV()
+    _pub(kv, _snap("Fr"), _master("2026-12-11T22:05:00Z", "2026-12-11"))
+    # verspaeteter Erstlauf fuer Do (kanonisch Do fehlt) — nur moeglich, wenn generated vor Fr 21:30
+    r = _pub(kv, _snap("Do-spaet"), _master("2026-12-11T21:10:00Z", "2026-12-10"))
+    assert r["role"] == "canonical" and r["referenceDay"] == "2026-12-10" and r["reader"] == "unchanged"
+    assert json.loads(kv.d["daily_market_snapshot"])["briefing"] == "Fr"
+    # Altbestand ohne briefingMeta, neuer als R -> unveraendert; aelter -> ueberschrieben
+    kv = FakeKV(); kv.d["daily_market_snapshot"] = json.dumps({"generated": "2026-12-12T04:15:00Z", "briefing": "alt-neu"})
+    r = _pub(kv, _snap("X"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
+    assert r["reader"] == "unchanged" and json.loads(kv.d["daily_market_snapshot"])["briefing"] == "alt-neu"
+    kv = FakeKV(); kv.d["daily_market_snapshot"] = json.dumps({"generated": "2026-12-09T22:15:00Z", "briefing": "alt"})
+    r = _pub(kv, _snap("Y"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
+    assert r["reader"] is True and json.loads(kv.d["daily_market_snapshot"])["briefing"] == "Y"
+    # Lesefehler am Lese-Schluessel -> nicht schreiben
+    kv = FakeKV(); kv.read_error.add("daily_market_snapshot")
+    r = _pub(kv, _snap("Z"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
+    assert r["role"] == "canonical" and r["reader"] == "read_error" and "daily_market_snapshot" not in kv.d
+
+
+def test_s3c_stale_negative_read():
+    R = "2026-12-11"
+    kv = FakeKV()
+    _pub(kv, _snap("erst"), _master("2026-12-11T22:05:00Z", R))
+    canon = kv.d.pop(f"daily_market_snapshot:{R}")       # simuliert veraltete 404-Sicht
+    r = _pub(kv, _snap("zweit"), _master("2026-12-12T04:15:00Z", R))
+    assert r["role"] == "late" and "note" in r
+    assert f"daily_market_snapshot:{R}" not in kv.d and kv.d["daily_market_snapshot"] == canon
 
 
 # ── S4 ───────────────────────────────────────────────────────────────────────
@@ -259,8 +354,8 @@ def test_s4_timeline_and_counterproof():
     assert roles == [("canonical", "2026-12-10"), ("late", "2026-12-10"), ("canonical", "2026-12-11"),
                      ("late", "2026-12-11"), ("late", "2026-12-11"), ("canonical", "2026-12-14")], roles
     assert reader == ["Do-22", "Do-22", "Fr-22", "Fr-22", "Fr-22", "Mo-22"], reader
-    assert json.loads(kv.d["daily_market_snapshot:late:2026-12-10"])["briefing"] == "Fr-10:13-verspaetet"
-    assert json.loads(kv.d["daily_market_snapshot:late:2026-12-11"])["briefing"] == "So-04"
+    assert json.loads(kv.d["daily_market_snapshot:late:2026-12-10:20261211T101300Z"])["briefing"] == "Fr-10:13-verspaetet"
+    assert [json.loads(kv.d[k])["briefing"] for k in _only(kv, "daily_market_snapshot:late:2026-12-11:")] == ["Sa-04", "So-04"]
     assert "daily_market_snapshot_us" not in kv.d
     # Gegenprobe: bisherige Regel
     old, seen = FakeKV(), []
