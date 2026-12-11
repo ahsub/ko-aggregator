@@ -1728,21 +1728,32 @@ logging.basicConfig(
 )
 log = logging.getLogger("aggregator")
 
+# v5.50.0 (#107, minimal): Herkunft des letzten Rueckgabewerts von get_last_trading_day():
+# "spy" = Datum der letzten SPY-Tageskerze, "fallback_today" = Kalenderdatum nach Abruffehler.
+# Landet als meta.last_trading_day_source im Master; das Morning Briefing verlangt "spy".
+_LAST_TRADING_DAY_SOURCE = None
+
+
 def get_last_trading_day():
     """
     Bestimmt den letzten echten US-Handelstag.
     Berücksichtigt Wochenenden und US-Feiertage via yfinance SPY-Daten.
+    Rueckgabewert unveraendert; Herkunft in _LAST_TRADING_DAY_SOURCE (v5.50.0, #107).
     """
+    global _LAST_TRADING_DAY_SOURCE
     try:
         spy = yf.download("SPY", period="5d", interval="1d",
                           auto_adjust=True, progress=False, threads=False)  # Fix: 10d→5d, socket timeout greift
         if spy is not None and len(spy) > 0:
             last_date = spy.index[-1].date()
             log.info(f"  Letzter Handelstag (via SPY): {last_date}")
+            _LAST_TRADING_DAY_SOURCE = "spy"
             return last_date
     except Exception as e:
         log.warning(f"  get_last_trading_day Fehler: {e}")
     from datetime import date
+    _LAST_TRADING_DAY_SOURCE = "fallback_today"
+    log.warning("  get_last_trading_day: Rueckfall auf Kalenderdatum (last_trading_day_source=fallback_today)")
     return date.today()
 
 def validate_data_freshness(results):
@@ -9435,7 +9446,8 @@ def _briefing_validation(snap_result, master, ref_day):
     Vollstaendig und validiert heisst (REVIEW-01 Punkt 4):
       - Briefing erzeugt (ok) und Text nicht leer;
       - meta.generated im Watchdog-Format und >= R T21:30Z;
-      - meta.last_trading_day == R (Grenze: Rueckfall auf date.today(), #107);
+      - meta.last_trading_day == R und meta.last_trading_day_source == "spy" (damit ist R das
+        Datum der letzten SPY-Tageskerze; Rueckfall auf date.today() wird abgewiesen, #107);
       - D26/D27-Diagnose vorhanden und unauffaellig: data_integrity.schema gesetzt,
         lastRowIncomplete.spy ist ausdruecklich False (None = Diagnose fehlt), flags leer
         (weder LAST_ROW_INCOMPLETE noch LABEL_AHEAD_OF_TICKER_DATA)."""
@@ -9453,6 +9465,10 @@ def _briefing_validation(snap_result, master, ref_day):
         reasons.append(f"Lauf vor Handelsschluss von {ref_day}")
     if str(meta.get("last_trading_day") or "") != ref_day:
         reasons.append(f"letzter Handelstag der Kursdaten {meta.get('last_trading_day')} statt {ref_day}")
+    if meta.get("last_trading_day_source") != "spy":
+        # REVIEW-02: ohne Herkunft "spy" ist last_trading_day == R kein Frische-Nachweis
+        # (Rueckfall auf date.today(), #107).
+        reasons.append(f"Herkunft last_trading_day {meta.get('last_trading_day_source')!r} statt 'spy'")
     di = meta.get("data_integrity")
     if not isinstance(di, dict) or not di.get("schema"):
         reasons.append("Datenintegritaets-Diagnose fehlt")
@@ -9507,7 +9523,12 @@ def _run_suffix(run_ts):
     dazu die GitHub-Run-ID, falls vorhanden (REVIEW-01 Punkt 2.2)."""
     base = re.sub(r"[^0-9TZ]", "", str(run_ts or "")) or "ohne-zeit"
     rid = os.environ.get("GITHUB_RUN_ID")
-    return f"{base}-{rid}" if rid else base
+    att = os.environ.get("GITHUB_RUN_ATTEMPT")
+    if rid:
+        base = f"{base}-{rid}"
+        if att:
+            base = f"{base}-{att}"   # REVIEW-02: Wiederholung desselben Laufs
+    return base
 
 
 def publish_daily_snapshot(snap_result, master, kv_read=None, kv_write=None, now_utc=None):
@@ -9551,13 +9572,26 @@ def publish_daily_snapshot(snap_result, master, kv_read=None, kv_write=None, now
         if r_state == "error":
             return "read_error"
         cur = _briefing_day_of(reader) if r_state == "ok" else None
-        if cur is not None and cur >= ref_day:
+        is_canonical = ((reader or {}).get("briefingMeta") or {}).get("role") == "canonical" \
+            if r_state == "ok" else False
+        # REVIEW-02: Altbestand ohne kanonische briefingMeta am selben Tag wird ersetzt.
+        if cur is not None and (cur > ref_day or (cur == ref_day and is_canonical)):
             return "unchanged"
         return bool(kv_write(content, BRIEFING_KEY))
 
     reasons = _briefing_validation(snap_result, master, ref_day)
     if reasons:
         return _side("rejected", reasons)
+
+    # REVIEW-02: Laeufe sind durch concurrency zeitlich geordnet, R steigt monoton. Traegt der
+    # Lese-Schluessel bereits einen NEUEREN kanonischen Tag, ist dieser Lauf aelter als der
+    # veroeffentlichte Stand -> kein kanonischer Schreibvorgang (auch nicht bei 404 fuer R).
+    r0_state, r0 = kv_read(BRIEFING_KEY)
+    if r0_state == "ok":
+        r0_day = _briefing_day_of(r0)
+        r0_canon = ((r0 or {}).get("briefingMeta") or {}).get("role") == "canonical"
+        if r0_day is not None and r0_canon and r0_day > ref_day:
+            return _side("rejected", [f"Referenztag {ref_day} aelter als veroeffentlichter Stand {r0_day}"])
 
     state, existing = kv_read(canon_key)
     if state == "error":
@@ -11705,6 +11739,7 @@ def main():
             "errors":       len(errors),
             "tickers_ok":   len(results),
             "last_trading_day": str(get_last_trading_day()),
+            "last_trading_day_source": _LAST_TRADING_DAY_SOURCE,   # v5.50.0 (#107): nach obigem Aufruf
             "data_integrity":   data_integrity,   # v5.48.0: D26-Diagnose, rein beobachtend
         },
         "market": {

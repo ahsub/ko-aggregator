@@ -26,9 +26,10 @@ Geprueft:
       late-Schluessel, kanonisch byte-gleich; unzulaessige -> je eigener rejected-Schluessel;
       KV-Lesefehler -> rejected; Schreibfehler kanonisch -> Lese-Schluessel unveraendert;
       Schreibfehler late/rejected im Status sichtbar; Reparatur nur mit kanonischem Inhalt.
-  S3b Lese-Schluessel nur vorwaerts (REVIEW-01 2.1): verspaeteter Erstlauf fuer aelteren Tag
-      wird kanonisch fuer diesen Tag, Lese-Schluessel bleibt beim neueren Tag; Altbestand ohne
-      briefingMeta wird ueber 'generated' eingeordnet; Lesefehler Lese-Schluessel -> unveraendert.
+  S3b Lese-Schluessel nur vorwaerts (REVIEW-01 2.1, REVIEW-02): Lauf fuer aelteren Tag nach
+      veroeffentlichtem neueren Stand -> rejected, nichts geschrieben (auch bei 404-Sicht auf den
+      aelteren Schluessel); Altbestand ohne briefingMeta ueber 'generated': neuer -> bleibt,
+      gleicher Tag/aelter -> ersetzt; Lesefehler Lese-Schluessel -> nicht schreiben.
   S3c Veraltete Negativ-Lesesicht: kanonischer Schluessel 404, Lese-Schluessel traegt R
       kanonisch -> late, kein zweites Kanonisch.
   S4  Zeitachse 10.–14.12.2026 (Do 22:00, Fr 10:13 verspaetet, Fr 22:00, Sa 04:15, So 04:15,
@@ -37,6 +38,8 @@ Geprueft:
       verspaeteten Lauf.
   S5  Einbindung in main(): Aufruf publish_daily_snapshot, keine Schreibzugriffe mehr auf
       daily_market_snapshot_us, keine Stunden-Regel.
+  S7  Herkunft last_trading_day (#107): get_last_trading_day() setzt "spy" bzw. "fallback_today"
+      (yfinance gemockt); Rueckgabewert unveraendert.
   S6  Keine Netzwerkzugriffe (requests.get/put gesperrt), KV nur simuliert.
 
 Lauf: python3 tests/test_briefing_schritt2.py   (oder pytest)
@@ -156,8 +159,8 @@ def test_s1b_freshness_equivalence():
 
 
 # ── S2 ───────────────────────────────────────────────────────────────────────
-def _master(gen, ltd, spy_incomplete=False, flags=(), schema="data_integrity/1", di=True):
-    m = {"meta": {"generated": gen, "last_trading_day": ltd}}
+def _master(gen, ltd, spy_incomplete=False, flags=(), schema="data_integrity/1", di=True, src="spy"):
+    m = {"meta": {"generated": gen, "last_trading_day": ltd, "last_trading_day_source": src}}
     if di:
         m["meta"]["data_integrity"] = {"schema": schema, "flags": list(flags),
                                        "lastRowIncomplete": {"spy": spy_incomplete}}
@@ -185,6 +188,8 @@ def test_s2_validation():
         (SNAP_OK, _master("2026-12-11T22:05:00Z", R, flags=["LAST_ROW_INCOMPLETE"]), "LAST_ROW_INCOMPLETE"),
         (SNAP_OK, _master("2026-12-11T22:05:00Z", R, flags=["LABEL_AHEAD_OF_TICKER_DATA"]), "LABEL_AHEAD"),
         (SNAP_OK, _master("2026-12-11T22:05:00.123Z", R), "unlesbar"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, src="fallback_today"), "Herkunft"),
+        (SNAP_OK, _master("2026-12-11T22:05:00Z", R, src=None), "Herkunft"),
     ]
     for snap, mm, expect in cases:
         r = ma._briefing_validation(snap, mm, R)
@@ -244,13 +249,17 @@ def test_s3_publish_rules():
     assert [json.loads(kv.d[k])["briefing"] for k in _only(kv, f"daily_market_snapshot:late:{R}:")] == ["B", "C"]
     assert kv.d[f"daily_market_snapshot:{R}"] == canon and kv.d["daily_market_snapshot"] == canon
     assert r1["reader"] == "unchanged"
-    # GITHUB_RUN_ID wird angehaengt
+    # GITHUB_RUN_ID und GITHUB_RUN_ATTEMPT werden angehaengt
     os.environ["GITHUB_RUN_ID"] = "4242"
     try:
         r3 = _pub(kv, _snap("D"), _master("2026-12-13T04:15:00Z", R))
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        r4 = _pub(kv, _snap("D2"), _master("2026-12-13T04:15:00Z", R))
     finally:
         os.environ.pop("GITHUB_RUN_ID", None)
+        os.environ.pop("GITHUB_RUN_ATTEMPT", None)
     assert r3["key"] == f"daily_market_snapshot:late:{R}:20261213T041500Z-4242"
+    assert r4["key"] == f"daily_market_snapshot:late:{R}:20261213T041500Z-4242-2"
 
     # unzulaessige Laeufe -> je eigener rejected-Schluessel, danach zulaessig -> kanonisch
     kv = FakeKV()
@@ -295,22 +304,34 @@ def test_s3_publish_rules():
 
 
 def test_s3b_reader_only_forward():
+    # verspaeteter Lauf fuer Do, nachdem Fr kanonisch veroeffentlicht ist -> rejected, nichts geaendert
     kv = FakeKV()
     _pub(kv, _snap("Fr"), _master("2026-12-11T22:05:00Z", "2026-12-11"))
-    # verspaeteter Erstlauf fuer Do (kanonisch Do fehlt) — nur moeglich, wenn generated vor Fr 21:30
+    before = dict(kv.d)
     r = _pub(kv, _snap("Do-spaet"), _master("2026-12-11T21:10:00Z", "2026-12-10"))
-    assert r["role"] == "canonical" and r["referenceDay"] == "2026-12-10" and r["reader"] == "unchanged"
-    assert json.loads(kv.d["daily_market_snapshot"])["briefing"] == "Fr"
-    # Altbestand ohne briefingMeta, neuer als R -> unveraendert; aelter -> ueberschrieben
+    assert r["role"] == "rejected" and "aelter als veroeffentlichter Stand" in r["reasons"][0]
+    assert "daily_market_snapshot:2026-12-10" not in kv.d
+    assert {k: v for k, v in kv.d.items() if not k.startswith("daily_market_snapshot:rejected:")} == before
+    # dito bei veralteter 404-Sicht auf einen frueher geschriebenen Do-Schluessel
+    kv = FakeKV()
+    _pub(kv, _snap("Do"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
+    _pub(kv, _snap("Fr"), _master("2026-12-11T22:05:00Z", "2026-12-11"))
+    kv.d.pop("daily_market_snapshot:2026-12-10")
+    r = _pub(kv, _snap("Do-2"), _master("2026-12-11T21:20:00Z", "2026-12-10"))
+    assert r["role"] == "rejected" and "daily_market_snapshot:2026-12-10" not in kv.d
+    # Altbestand ohne briefingMeta: neuer als R -> unveraendert; gleicher Tag oder aelter -> ersetzt
     kv = FakeKV(); kv.d["daily_market_snapshot"] = json.dumps({"generated": "2026-12-12T04:15:00Z", "briefing": "alt-neu"})
     r = _pub(kv, _snap("X"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
     assert r["reader"] == "unchanged" and json.loads(kv.d["daily_market_snapshot"])["briefing"] == "alt-neu"
-    kv = FakeKV(); kv.d["daily_market_snapshot"] = json.dumps({"generated": "2026-12-09T22:15:00Z", "briefing": "alt"})
+    kv = FakeKV(); kv.d["daily_market_snapshot"] = json.dumps({"generated": "2026-12-11T04:17:42Z", "briefing": "alt-gleich"})
     r = _pub(kv, _snap("Y"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
     assert r["reader"] is True and json.loads(kv.d["daily_market_snapshot"])["briefing"] == "Y"
+    kv = FakeKV(); kv.d["daily_market_snapshot"] = json.dumps({"generated": "2026-12-09T22:15:00Z", "briefing": "alt"})
+    r = _pub(kv, _snap("Z"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
+    assert r["reader"] is True and json.loads(kv.d["daily_market_snapshot"])["briefing"] == "Z"
     # Lesefehler am Lese-Schluessel -> nicht schreiben
     kv = FakeKV(); kv.read_error.add("daily_market_snapshot")
-    r = _pub(kv, _snap("Z"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
+    r = _pub(kv, _snap("W"), _master("2026-12-10T22:05:00Z", "2026-12-10"))
     assert r["role"] == "canonical" and r["reader"] == "read_error" and "daily_market_snapshot" not in kv.d
 
 
@@ -377,6 +398,7 @@ def test_s5_main_wiring():
     assert 'key="daily_market_snapshot_us"' not in code and "_lauf_hour" not in code
     assert re.findall(r'push_to_cloudflare_kv\([^)]*daily_market_snapshot', code) == []
     assert ma.AGGREGATOR_VERSION == "5.50.0"
+    assert '"last_trading_day_source": _LAST_TRADING_DAY_SOURCE' in src
 
 
 # ── S6 ───────────────────────────────────────────────────────────────────────
@@ -388,6 +410,26 @@ def test_s6_kv_read_without_creds_is_error():
         for k, v in env_old.items():
             if v is not None:
                 os.environ[k] = v
+
+
+# ── S7 ───────────────────────────────────────────────────────────────────────
+def test_s7_last_trading_day_source():
+    import pandas as pd
+    from datetime import date
+    old = ma.yf.download
+    try:
+        ma.yf.download = lambda *a, **k: pd.DataFrame({"Close": [1.0, 2.0]},
+                                                     index=pd.to_datetime(["2026-12-10", "2026-12-11"]))
+        assert ma.get_last_trading_day() == date(2026, 12, 11) and ma._LAST_TRADING_DAY_SOURCE == "spy"
+        def boom(*a, **k):
+            raise RuntimeError("yfinance down")
+        ma.yf.download = boom
+        assert ma.get_last_trading_day() == date.today() and ma._LAST_TRADING_DAY_SOURCE == "fallback_today"
+        ma.yf.download = lambda *a, **k: pd.DataFrame()
+        ma.get_last_trading_day()
+        assert ma._LAST_TRADING_DAY_SOURCE == "fallback_today"
+    finally:
+        ma.yf.download = old
 
 
 if __name__ == "__main__":
