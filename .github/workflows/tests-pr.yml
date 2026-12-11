@@ -47,7 +47,7 @@ jobs:
       - name: Abhaengigkeiten (wie market-aggregator.yml, yfinance gepinnt)
         run: |
           python -m pip install --upgrade pip
-          pip install "yfinance==1.5.2" requests numpy pandas openpyxl scipy pytest
+          pip install "yfinance==1.5.2" requests numpy pandas openpyxl scipy pytest pyyaml
 
       - name: Python-Tests (alle Dateien unter tests/, Skips mit Grund)
         run: python -m pytest tests/ -rs --tb=short --junitxml=report.xml
