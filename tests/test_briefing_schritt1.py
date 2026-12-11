@@ -6,7 +6,8 @@ uiq-tracker #109 (Prompt-Formatierung B5/B8/B12), #114 (DIX ETF-Korb veraltet),
 #88 (HY-Signal relativ). Quelle der Befunde: Muse-Zwischenbilanz 11.12.2026.
 
 Geprueft (positive UND negative Faelle, Gegenprobe gegen den Vorgaengerstand):
-  T1  FINRA-Kopfzeile: Spalten werden per Name gefunden; unbekannte Kopfzeile -> None.
+  T1  FINRA-Kopfzeile: Spalten per Name (auch mit BOM, Tab, Leerzeichen); unbekannt -> None.
+      Datei mit CRLF und BOM wird gelesen.
   T2  fetch_finra_dix_csv mit FINRA-Layout (Date|Symbol|..., Trailer = Anzahl): ok, Korb 4/4,
       DIX = Summe/Summe, Datum aus der Datei. GEGENPROBE: Fassung BASE_REF liefert ok=False.
   T2b Datei-Integritaet (REVIEW-01/02): Korb 1/4 und 3/4, Trailer fehlt/abweichend, uneinheitliches
@@ -27,12 +28,15 @@ Geprueft (positive UND negative Faelle, Gegenprobe gegen den Vorgaengerstand):
       "vvix: <zahl>"/"skew: <zahl>"-Zeilen, Termstruktur-Zeile, Gates-Zeile wie BASE_REF.
       GEGENPROBE: der Prompt von BASE_REF enthaelt die Fehler (Dict-Dump, "vvix: ").
   T11 Aktive Kopie: generate_daily_snapshot ist die zweite Definition (die geaenderte).
-  T12 OAuth-Ersatzweg (gemockt): Korb 3/4 -> ok=False; 4/4 -> ok, basketSize 4, proxy True.
-  T13 Gesamtablauf _assemble_finra_dix (REVIEW-02): CSV ok; CSV fehlerhaft -> OAuth aktuell
-      (Wert aus OAuth, CSV-Grund sichtbar); CSV fehlerhaft -> OAuth veraltet (n/v); beide
-      scheitern; CSV-Ausnahme; dix-Ersatz nur bei leerem "dix", gekennzeichnet "_fallback".
-  T14 Prompt: ein FINRA-Ersatzwert in "dix" erscheint nicht als "DIX (SqueezeMetrics ...)";
-      ein SqueezeMetrics-Wert schon. Keine Bezeichnung "Echter DIX"/"(echt)" im FINRA-Code.
+  T12 fetch_finra_dix (OAuth, nicht mehr im Ablauf; gemockt): Korb 3/4 -> ok=False; 4/4 -> ok;
+      nan/inf/negativ/Short > Total -> ok=False; Pagination mit aelterem Datum auf Seite 0 und
+      neuestem Datum verteilt auf Seite 0/1 bricht nicht zu frueh ab (REVIEW-03).
+  T13 Gesamtablauf _assemble_finra_dix (REVIEW-02/03): CSV ok; CSV fehlerhaft -> n/v mit Grund,
+      KEIN OAuth-Aufruf (Netzwerksperre); CSV veraltet -> n/v; CSV-Ausnahme -> n/v;
+      dix-Ersatz nur bei leerem "dix", gekennzeichnet "_fallback".
+  T14 Prompt: ein FINRA-Ersatzwert in "dix" erscheint nicht als "DIX (SqueezeMetrics ...)", auch
+      nicht bei source="squeezemetrics" mit _fallback; ein echter SqueezeMetrics-Wert schon.
+      Keine Bezeichnung "Echter DIX"/"(echt)" im FINRA-Code.
 
 Netzwerk: requests.get ist fuer alle Tests durch eine Sperre ersetzt (jeder ungemockte Abruf
 -> Fehler); der Makro-Kalender ist in T9/T10 durch eine feste leere Liste ersetzt.
@@ -207,7 +211,10 @@ def test_t1_finra_columns():
     assert ma._finra_csv_columns(FINRA_HEADER) == (1, 2, 4, 0)
     assert ma._finra_csv_columns("Date|Symbol|ShortVolume|Short Exempt Volume|TotalVolume|Market") == (1, 2, 4, 0)
     assert ma._finra_csv_columns("Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market") == (0, 1, 3, None)
+    assert ma._finra_csv_columns("\ufeffDate|Symbol|Short Volume|ShortExemptVolume|Total\tVolume|Market") == (1, 2, 4, 0)
     assert ma._finra_csv_columns("foo|bar") is None
+    crlf = "\ufeff" + _finra_file("20261210", ROWS_OK).replace("\n", "\r\n")
+    assert ma._parse_finra_cnms(crlf, ma.DIX_ETF_BASKET, "20261210")["status"] == "ok"
     assert ma._finra_csv_columns("") is None
 
 
@@ -472,17 +479,33 @@ class _JResp:
         return self._rows
 
 
-def test_t12_oauth_basket_complete():
-    def rows(syms):
-        return [{"securitiesInformationProcessorSymbolIdentifier": s, "shortParQuantity": 10,
-                 "totalParQuantity": 20, "tradeReportDate": "2026-12-10"} for s in syms]
+def test_t12_oauth_function():
+    def rows(syms, date="2026-12-10", sh=10, tot=20):
+        return [{"securitiesInformationProcessorSymbolIdentifier": s, "shortParQuantity": sh,
+                 "totalParQuantity": tot, "tradeReportDate": date} for s in syms]
     env_old = {k: os.environ.get(k) for k in ("FINRA_CLIENT_ID", "FINRA_CLIENT_SECRET")}
-    tok_old = ma._finra_get_token
+    tok_old, ps_old = ma._finra_get_token, None
     os.environ["FINRA_CLIENT_ID"] = os.environ["FINRA_CLIENT_SECRET"] = "test-dummy"
     ma._finra_get_token = lambda *a, **k: "dummy"
+    ALL = ["SPY", "QQQ", "IWM", "DIA"]
     try:
-        r3 = _with_get(lambda *a, **k: _JResp(rows(["SPY", "QQQ", "IWM"])), ma.fetch_finra_dix)
-        r4 = _with_get(lambda *a, **k: _JResp(rows(["SPY", "QQQ", "IWM", "DIA"])), ma.fetch_finra_dix)
+        r3 = _with_get(lambda *a, **k: _JResp(rows(ALL[:3])), ma.fetch_finra_dix)
+        r4 = _with_get(lambda *a, **k: _JResp(rows(ALL)), ma.fetch_finra_dix)
+        bad = {}
+        for sh, tot in (("nan", 20), (10, "inf"), (-1, 20), (30, 20)):
+            rr = rows(ALL)
+            rr[0]["shortParQuantity"], rr[0]["totalParQuantity"] = sh, tot
+            bad[(sh, tot)] = _with_get(lambda *a, rr=rr, **k: _JResp(rr), ma.fetch_finra_dix)
+        # Pagination: Seite 0 = alle 4 am 09.12. + SPY/QQQ am 10.12. (voll, 5000 Zeilen);
+        # Seite 1 = IWM/DIA am 10.12. Alte Abbruchregel haette nach Seite 0 abgebrochen.
+        filler = rows(["XXX"], "2026-12-09") * (5000 - 6)
+        page0 = rows(ALL, "2026-12-09") + rows(["SPY", "QQQ"]) + filler
+        page1 = rows(["IWM", "DIA"])
+        calls = []
+        def paged(url, params=None, **k):
+            calls.append(params["offset"])
+            return _JResp(page0 if params["offset"] == 0 else page1)
+        rp = _with_get(paged, ma.fetch_finra_dix)
     finally:
         ma._finra_get_token = tok_old
         for k, v in env_old.items():
@@ -492,6 +515,10 @@ def test_t12_oauth_basket_complete():
                 os.environ[k] = v
     assert r3["ok"] is False and "Korb unvollstaendig" in r3["reason"], r3
     assert r4["ok"] is True and r4["basketSize"] == 4 and r4["proxy"] is True and r4["date"] == "2026-12-10", r4
+    for k, v in bad.items():
+        assert v["ok"] is False and ("ungueltig" in v["reason"] or "Zahlenformat" in v["reason"]), (k, v)
+    assert calls == [0, 5000], calls
+    assert rp["ok"] is True and rp["date"] == "2026-12-10" and rp["basketSize"] == 4, rp
 
 
 # ── T13 ──────────────────────────────────────────────────────────────────────
@@ -499,48 +526,40 @@ def test_t13_assemble_flow():
     now = _utc(2026, 12, 11)
     csv_ok = {"ok": True, "dix": 55.0, "date": "2026-12-10", "source": "finra_regsho_csv",
               "basketSize": 4, "perTicker": {k: {} for k in ma.DIX_ETF_BASKET}, "methodology": "m"}
-    oauth_fresh = {"ok": True, "dix": 56.0, "date": "2026-12-10", "source": "finra_regshodaily",
-                   "basketSize": 4, "perTicker": {k: {} for k in ma.DIX_ETF_BASKET}}
-    oauth_stale = dict(oauth_fresh, dix=57.38, date="2026-01-06")
     csv_bad = {"ok": False, "reason": "FINRA CSV 20261210: Datei unvollstaendig: 3 Datensaetze, Trailer 99"}
-    calls = []
-
-    def oauth(res):
-        def f():
-            calls.append("oauth")
-            return dict(res)
-        return f
-
-    # a) CSV ok -> kein OAuth
+    import inspect
+    assert list(inspect.signature(ma._assemble_finra_dix).parameters) == ["dix_gex", "csv_fn", "now_utc"]
+    # a) CSV ok
     dg = {"dix": 45.7, "source": "squeezemetrics"}
-    r = ma._assemble_finra_dix(dg, lambda b: dict(csv_ok), oauth(oauth_fresh), now)
+    r = ma._assemble_finra_dix(dg, lambda b: dict(csv_ok), now)
     assert r["dix"] == 55.0 and dg["dixEtfBasket"] == 55.0 and dg["dixEtfBasketSource"] == "finra_regsho_csv"
-    assert "oauth" not in calls and "dixEtfBasketCsvReason" not in dg and dg["dix"] == 45.7
-    # b) CSV fehlerhaft -> OAuth aktuell -> Wert aus OAuth, CSV-Grund sichtbar
+    assert "dixEtfBasketCsvReason" not in dg and dg["dix"] == 45.7
+    # b) CSV fehlerhaft -> n/v, Grund sichtbar, kein OAuth (Netzwerksperre wuerde ausloesen)
     dg = {"dix": 45.7, "source": "squeezemetrics"}
-    ma._assemble_finra_dix(dg, lambda b: dict(csv_bad), oauth(oauth_fresh), now)
-    assert dg["dixEtfBasket"] == 56.0 and dg["dixEtfBasketSource"] == "finra_regshodaily"
-    assert "Trailer 99" in dg["dixEtfBasketCsvReason"] and dg["dix"] == 45.7
-    # c) CSV fehlerhaft -> OAuth veraltet -> n/v
+    ma._assemble_finra_dix(dg, lambda b: dict(csv_bad), now)
+    assert "dixEtfBasket" not in dg and "Trailer 99" in dg["dixEtfBasketCsvReason"]
+    assert "Trailer 99" in dg["dixEtfBasketUnavailableReason"] and dg["dix"] == 45.7
+    assert "Trailer 99" in ma._prompt_line_dix_etf(dg) and ma._prompt_line_dix_etf(dg).startswith("DIX (ETF-Korb): n/v")
+    # c) CSV formal ok, aber veraltet -> n/v
     dg = {}
-    ma._assemble_finra_dix(dg, lambda b: dict(csv_bad), oauth(oauth_stale), now)
-    assert "dixEtfBasket" not in dg and dg["dixEtfBasketStaleDate"] == "2026-01-06"
-    assert dg["dixEtfBasketUnavailableReason"].startswith("veraltet") and "dix" not in dg
-    assert ma._prompt_line_dix_etf(dg).startswith("DIX (ETF-Korb): n/v (letzter Datenstand 2026-01-06)")
-    # d) beide scheitern
-    dg = {}
-    ma._assemble_finra_dix(dg, lambda b: dict(csv_bad), oauth({"ok": False, "reason": "keine Zugangsdaten"}), now)
-    assert "dixEtfBasket" not in dg and dg["dixEtfBasketUnavailableReason"] == "keine Zugangsdaten"
-    # e) CSV-Ausnahme -> OAuth
+    ma._assemble_finra_dix(dg, lambda b: dict(csv_ok, date="2026-12-07"), now)
+    assert "dixEtfBasket" not in dg and dg["dixEtfBasketStaleDate"] == "2026-12-07"
+    assert dg["dixEtfBasketUnavailableReason"].startswith("veraltet")
+    # d) CSV-Ausnahme -> n/v
     def boom(b):
         raise RuntimeError("kaputt")
     dg = {}
-    ma._assemble_finra_dix(dg, boom, oauth(oauth_fresh), now)
-    assert dg["dixEtfBasket"] == 56.0 and "kaputt" in dg["dixEtfBasketCsvReason"]
-    # f) dix leer -> Ersatz mit Kennzeichnung
+    ma._assemble_finra_dix(dg, boom, now)
+    assert "dixEtfBasket" not in dg and "kaputt" in dg["dixEtfBasketCsvReason"]
+    # e) dix leer -> Ersatz mit Kennzeichnung
     dg = {"dix": None, "source": "squeezemetrics_error"}
-    ma._assemble_finra_dix(dg, lambda b: dict(csv_ok), oauth(oauth_fresh), now)
+    ma._assemble_finra_dix(dg, lambda b: dict(csv_ok), now)
     assert dg["dix"] == 55.0 and dg["dixSource"] == "finra_regsho_csv_fallback"
+    # f) Produktionsaufruf ohne OAuth
+    src = open(os.path.join(HERE, "market_aggregator.py"), encoding="utf-8").read()
+    assert "_assemble_finra_dix(dix_gex, fetch_finra_dix_csv)" in src
+    calls = [l for l in src.splitlines() if "fetch_finra_dix(" in l and not l.lstrip().startswith(("def ", "#"))]
+    assert calls == [], calls   # keine Aufrufstelle des OAuth-Ersatzwegs mehr
 
 
 # ── T14 ──────────────────────────────────────────────────────────────────────
@@ -553,6 +572,10 @@ def test_t14_prompt_dix_naming():
                                 "dixEtfBasketDate": "2026-12-10", "dixEtfBasketSize": 4}
     p = _capture_prompt(ma.generate_daily_snapshot, m_fb)
     assert p and "DIX (SqueezeMetrics" not in p and "DIX-Proxy (ETF-Korb" in p
+    m_fb2 = copy.deepcopy(m_fb)
+    m_fb2["market"]["dixGex"]["source"] = "squeezemetrics"
+    p = _capture_prompt(ma.generate_daily_snapshot, m_fb2)
+    assert p and "DIX (SqueezeMetrics" not in p
     m_sq = copy.deepcopy(base)
     m_sq["market"]["dixGex"] = {"dix": 45.73, "source": "squeezemetrics", "gex": 1.2}
     p = _capture_prompt(ma.generate_daily_snapshot, m_sq)

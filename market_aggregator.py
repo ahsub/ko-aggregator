@@ -1326,8 +1326,9 @@ AGGREGATOR_VERSION = "5.49.0"
 #   (6) DIX-ETF-Korb mit mehr als DIX_ETF_MAX_MISSED_SESSIONS verpassten NYSE-Handelstagen,
 #       ohne/unlesbares oder kuenftiges Datum wird nicht ausgegeben (dixEtfBasket=None,
 #       dixEtfBasketStale*); Prompt nennt Datenstand, Korbgroesse oder n/v mit Grund.
-#   (7) Ablauf CSV -> OAuth-Ersatzweg -> Aktualitaet in _assemble_finra_dix() (testbar); CSV-Grund
-#       in dixEtfBasketCsvReason. Server-Prompt nennt "dix" nur bei Quelle SqueezeMetrics (ein
+#   (7) Ablauf CSV -> Aktualitaet in _assemble_finra_dix() (testbar); CSV-Grund in
+#       dixEtfBasketCsvReason. OAuth-Ersatzweg fetch_finra_dix nicht mehr im Ablauf (liefert ohne
+#       Datumsfilter nur die aeltesten Zeilen); dort Wertpruefung und Abbruchbedingung korrigiert. Server-Prompt nennt "dix" nur bei Quelle SqueezeMetrics (ein
 #       FINRA-Ersatzwert mit dixSource *_fallback erscheint dort nicht). CSV-Werte: nur endlich,
 #       nicht negativ, ShortVolume <= TotalVolume. FINRA-Funktionen nicht mehr "echter DIX".
 # v5.48.0 (06.10.2026): D26 Variante A-1 (Axel-Entscheidung 06.10.2026) — REIN DIAGNOSTISCH.
@@ -8083,9 +8084,12 @@ def fetch_finra_dix() -> dict:
     fetch_finra_dix_csv(); gleiche Kennzahl: FINRA-Off-Exchange-Short-Volume-Quote
     (Summe ShortVolume / Summe TotalVolume, volumengewichtet), kein SqueezeMetrics-DIX.
 
-    v5.49.0 (#114): Ohne Datumsfilter liefert die API die aeltesten Zeilen zuerst
-    (Lauf 48773067240: Stand 2026-01-06 bei 6.966.670 Zeilen). Ergebnisse werden
-    deshalb von _dix_etf_age_guard geprueft; nur ein vollstaendiger Korb ist ok.
+    v5.49.0 (#114, REVIEW-03): NICHT MEHR IM ABLAUF (_assemble_finra_dix ruft sie nicht
+    auf). Ohne Datumsfilter liefert die API die aeltesten Zeilen zuerst (Lauf
+    48773067240: Stand 2026-01-06, erste 25.000 von 6.966.670 Zeilen); innerhalb von
+    8 Seiten kann sie keinen aktuellen Wert liefern. Wiederaufnahme erst mit
+    Datumsfilter in der Abfrage und Test gegen die echte API. Wertpruefung und
+    Abbruchbedingung sind trotzdem korrigiert (vollstaendiger Korb am neuesten Datum).
 
     v3 (10.07.2026, nach zwei Testläufen): Echte Feldnamen jetzt bekannt
     (securitiesInformationProcessorSymbolIdentifier, totalParQuantity,
@@ -8146,10 +8150,12 @@ def fetch_finra_dix() -> dict:
             log.info(f"  FINRA Seite {page}: {len(rows)} Zeilen (Record-Total Header: {total_hdr})")
             if len(rows) < PAGE_SIZE:
                 break  # letzte Seite erreicht
-            # Sobald unsere Ticker in den bisherigen Zeilen auftauchen, reicht's
-            found_syms = {row.get(SYM_FIELD) for row in all_rows}
+            # v5.49.0 (REVIEW-03): erst abbrechen, wenn alle 4 Ticker am neuesten
+            # bisher gesehenen Datum vorliegen (vorher: irgendwo in den Zeilen).
+            _dmax = max((row.get(DATE_FIELD) for row in all_rows if row.get(DATE_FIELD)), default=None)
+            found_syms = {row.get(SYM_FIELD) for row in all_rows if row.get(DATE_FIELD) == _dmax}
             if TICKERS.issubset(found_syms):
-                log.info(f"  FINRA: alle 4 Ticker nach Seite {page} gefunden, breche Pagination ab")
+                log.info(f"  FINRA: alle 4 Ticker am {_dmax} nach Seite {page} gefunden, breche Pagination ab")
                 break
 
         if not all_rows:
@@ -8171,9 +8177,14 @@ def fetch_finra_dix() -> dict:
                 continue
             if latest_date and row.get(DATE_FIELD) != latest_date:
                 continue
-            short_v = float(row.get(SHORT_FIELD) or 0)
-            total_v = float(row.get(TOTAL_FIELD) or 0)
-            if total_v <= 0:
+            try:
+                short_v = float(row.get(SHORT_FIELD) or 0)
+                total_v = float(row.get(TOTAL_FIELD) or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": f"Zahlenformat {sym} am {latest_date}"}
+            if not _finra_volumes_valid(short_v, total_v):   # v5.49.0 (REVIEW-03)
+                return {"ok": False, "reason": f"Wert ungueltig {sym} am {latest_date}: {short_v}/{total_v}"}
+            if total_v == 0:
                 continue
             matched_syms.add(sym)
             entry = per_ticker.setdefault(sym, {"short": 0.0, "total": 0.0})
@@ -8352,10 +8363,17 @@ DIX_US_HOLIDAYS = frozenset([
 DIX_US_HOLIDAYS_VALID_THROUGH = "2028-12-31"
 
 
+def _finra_volumes_valid(short_v, total_v):
+    """v5.49.0 (REVIEW-02/03): gueltig nur endlich, nicht negativ, ShortVolume <= TotalVolume.
+    Gilt fuer CSV- und OAuth-Pfad gleich."""
+    return (math.isfinite(short_v) and math.isfinite(total_v)
+            and short_v >= 0 and total_v >= 0 and short_v <= total_v)
+
+
 def _finra_csv_columns(header):
     """v5.49.0 (#114): Spaltenindizes (Symbol, ShortVolume, TotalVolume, Date|None)
     aus der FINRA-Kopfzeile; None, wenn Pflichtspalten fehlen."""
-    names = [h.strip().lower().replace(" ", "") for h in (header or "").split("|")]
+    names = ["".join(h.replace("\ufeff", "").split()).lower() for h in (header or "").split("|")]
     try:
         i_sym = names.index("symbol")
         i_short = names.index("shortvolume")
@@ -8416,10 +8434,8 @@ def _parse_finra_cnms(text, basket, file_date):
             total_v = float(parts[i_total])
         except ValueError:
             return {"status": "error", "reason": f"Zahlenformat {sym}: {line[:60]!r}"}
-        # REVIEW-02: float() akzeptiert nan/inf; nur endliche, nicht negative Werte
-        # mit ShortVolume <= TotalVolume sind gueltig.
-        if not (math.isfinite(short_v) and math.isfinite(total_v)) or short_v < 0 or total_v < 0 \
-                or short_v > total_v:
+        # REVIEW-02: float() akzeptiert nan/inf.
+        if not _finra_volumes_valid(short_v, total_v):
             return {"status": "error", "reason": f"Wert ungueltig {sym}: {line[:60]!r}"}
         if total_v == 0:
             continue
@@ -8488,18 +8504,18 @@ def _dix_etf_age_guard(finra_dix, dix_gex, now_utc=None):
     return {"ok": False, "reason": why}
 
 
-def _assemble_finra_dix(dix_gex, csv_fn, oauth_fn, now_utc=None):
-    """v5.49.0 (#114, REVIEW-02): DIX-Proxy (ETF-Korb) bestimmen und in dix_gex ablegen.
+def _assemble_finra_dix(dix_gex, csv_fn, now_utc=None):
+    """v5.49.0 (#114, REVIEW-02/03): DIX-Proxy (ETF-Korb) bestimmen und in dix_gex ablegen.
 
-    Reihenfolge: (1) FINRA-CSV (csv_fn). (2) Scheitert sie — auch an einer fehlerhaften
-    Datei —, wird der OAuth-Ersatzweg (oauth_fn) versucht. Das ist eine andere Quelle
-    (FINRA Query API), kein Rueckgriff auf eine aeltere CSV-Datei; der CSV-Grund bleibt
-    in dixEtfBasketCsvReason sichtbar. (3) Das Ergebnis beider Wege durchlaeuft
-    _dix_etf_age_guard. (4) Nur ein vollstaendiger, aktueller Korb landet in dixEtfBasket*;
-    sonst dixEtfBasketUnavailableReason (Prompt und Frontend zeigen dann n/v).
-    dix_gex["dix"] (SqueezeMetrics) wird nur befuellt, wenn es leer ist, und dann mit
-    dixSource "<quelle>_fallback" gekennzeichnet (bisheriges Verhalten; der Server-Prompt
-    nennt "dix" nur bei Quelle squeezemetrics, s. generate_daily_snapshot).
+    Einzige Quelle: FINRA-Reg-SHO-Tagesdatei (csv_fn = fetch_finra_dix_csv). Der fruehere
+    OAuth-Ersatzweg (fetch_finra_dix) ist aus dem Ablauf genommen: Er liefert ohne
+    Datumsfilter die aeltesten Zeilen und konnte nie einen aktuellen Wert liefern
+    (Lauf 48773067240). Scheitert die CSV-Datei, ist der Wert n/v; der Grund steht in
+    dixEtfBasketCsvReason und dixEtfBasketUnavailableReason.
+    Ablauf: CSV -> _dix_etf_age_guard -> nur ein vollstaendiger, aktueller Korb landet in
+    dixEtfBasket*. dix_gex["dix"] (SqueezeMetrics) wird nur befuellt, wenn es leer ist, und
+    dann mit dixSource "<quelle>_fallback" gekennzeichnet (bisheriges Verhalten; der
+    Server-Prompt nennt "dix" nur bei Quelle squeezemetrics ohne _fallback).
     Rueckgabe: das verwendete finra_dix-Ergebnis."""
     log.info("  FINRA DIX-Proxy: CSV (Reg SHO Tagesdatei)...")
     try:
@@ -8507,13 +8523,8 @@ def _assemble_finra_dix(dix_gex, csv_fn, oauth_fn, now_utc=None):
     except Exception as _e:
         finra_dix = {"ok": False, "reason": f"Ausnahme: {str(_e)[:200]}"}
     if not finra_dix.get("ok"):
-        log.warning(f"  FINRA DIX CSV ohne Ergebnis: {finra_dix.get('reason')} — OAuth-Ersatzweg")
+        log.warning(f"  FINRA DIX CSV ohne Ergebnis: {finra_dix.get('reason')} — DIX-Proxy n/v")
         dix_gex["dixEtfBasketCsvReason"] = finra_dix.get("reason")
-        try:
-            finra_dix = oauth_fn()
-        except Exception as _e:
-            log.warning(f"  FINRA DIX OAuth2 fehlgeschlagen: {_e}")
-            finra_dix = {"ok": False, "reason": str(_e)[:200]}
 
     finra_dix = _dix_etf_age_guard(finra_dix, dix_gex, now_utc)
 
@@ -11238,8 +11249,8 @@ def main():
 
     # ── FINRA DIX-Proxy (ETF-Korb) ───────────────────────────────────────────
     # v5.49.0 (#114): Ablauf in _assemble_finra_dix() (testbar): CSV -> bei Fehlschlag
-    # OAuth-Ersatzweg -> Aktualitaetspruefung -> Ablage unter dixEtfBasket*.
-    _assemble_finra_dix(dix_gex, fetch_finra_dix_csv, fetch_finra_dix)
+    # Aktualitaetspruefung -> Ablage unter dixEtfBasket* (OAuth-Ersatzweg nicht mehr im Ablauf).
+    _assemble_finra_dix(dix_gex, fetch_finra_dix_csv)
 
     # BUGFIX (16.07.2026, Axel-Anfrage): "ETF-Modul-Lösung" statt Einzelfall —
     # vorher nur XLK als Proof-of-Concept. Liste identisch zur bereits
