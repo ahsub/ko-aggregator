@@ -33,10 +33,13 @@ const out = console.log;
 const logs = [];
 console.log = (s) => { logs.push(String(s)); };
 
-function kvRaw(meta) {
+function kvRaw(meta, opts = {}) {
   if (meta === null) return null;
-  // Aufbau wie master_market_data: meta-Block am Anfang, danach weitere Blöcke.
-  return JSON.stringify({ schema: { v: 1 }, meta, market: { x: 1 }, tickers: {} });
+  if (opts.raw) return opts.raw;
+  // Aufbau wie master_market_data (Archiv-Snapshot 11.12.2026): "schema" mit
+  // schema.documentation.meta als String-Wert vor dem echten meta-Block.
+  return JSON.stringify({ schema: { version: '3.0', documentation: { meta: 'Run-Metadaten: Zeitstempel' } },
+                          meta, market: { x: 1 }, tickers: {} });
 }
 function envFor(raw, kvThrows = false) {
   return {
@@ -49,7 +52,7 @@ const results = [];
 async function cronCase(name, nowISO, cron, meta, expectDispatch, opts = {}) {
   setNow(nowISO); calls.length = 0; logs.length = 0;
   let waited;
-  await mod.scheduled({ cron }, envFor(kvRaw(meta), opts.kvThrows), { waitUntil: (p) => { waited = p; } });
+  await mod.scheduled({ cron }, envFor(kvRaw(meta, opts), opts.kvThrows), { waitUntil: (p) => { waited = p; } });
   await waited;
   const did = calls.length > 0;
   const refLine = logs.join('\n').match(/Referenz-Handelstag: (\S+)/);
@@ -83,6 +86,8 @@ await cronCase('R5 Mo 04:15, Fr-Daten vom Sa', '2026-12-07T04:15:00Z', C04,
   { generated: '2026-12-05T03:28:56Z', last_trading_day: '2026-12-04' }, false, { expectRef: '2026-12-04' });
 await cronCase('R6 Mo 13:45, Fr-Daten', '2026-12-07T13:45:00Z', C13,
   { generated: '2026-12-05T03:28:56Z', last_trading_day: '2026-12-04' }, false, { expectRef: '2026-12-04' });
+await cronCase('R8 So 13:45 (Cloudflare 1-5 = So–Do), Fr-Daten', '2026-12-06T13:45:00Z', C13,
+  { generated: '2026-12-05T03:28:56Z', last_trading_day: '2026-12-04' }, false, { expectRef: '2026-12-04' });
 await cronCase('R7 Di 13:45, nur Fr-Daten (Mo fehlt)', '2026-12-08T13:45:00Z', C13,
   { generated: '2026-12-07T04:18:00Z', last_trading_day: '2026-12-04' }, true, { expectRef: '2026-12-07' });
 // Feiertage
@@ -92,6 +97,10 @@ await cronCase('F2 Sa 02.01.2027 04:15 nach Neujahr, Daten 31.12.', '2027-01-02T
   { generated: '2027-01-01T04:20:00Z', last_trading_day: '2026-12-31' }, false, { expectRef: '2026-12-31' });
 await cronCase('F3 Di 19.01.2027 04:15 nach MLK, nur Do-Daten', '2027-01-19T04:15:00Z', C04,
   { generated: '2027-01-15T04:20:00Z', last_trading_day: '2027-01-14' }, true, { expectRef: '2027-01-15' });
+await cronCase('F4 Di 18.01.2028 04:15 nach MLK 2028, Fr-Daten', '2028-01-18T04:15:00Z', C04,
+  { generated: '2028-01-15T04:20:00Z', last_trading_day: '2028-01-14' }, false, { expectRef: '2028-01-14' });
+await cronCase('F5 Mo 03.01.2028 04:15 (Neujahr Sa, nicht nachgeholt), Fr-Daten', '2028-01-03T04:15:00Z', C04,
+  { generated: '2028-01-01T04:20:00Z', last_trading_day: '2027-12-31' }, false, { expectRef: '2027-12-31' });
 // last_trading_day
 await cronCase('L1 generated spät, last_trading_day hinkt (Datenanbieter)', '2026-12-09T04:15:00Z', C04,
   { generated: '2026-12-08T22:10:00Z', last_trading_day: '2026-12-07' }, true, { expectRef: '2026-12-08' });
@@ -99,6 +108,19 @@ await cronCase('L2 last_trading_day fehlt (alter Stand), generated passt', '2026
   { generated: '2026-12-08T22:10:00Z' }, false, { expectRef: '2026-12-08' });
 await cronCase('L3 last_trading_day passt, generated vor Sitzungsende', '2026-12-09T04:15:00Z', C04,
   { generated: '2026-12-08T20:00:00Z', last_trading_day: '2026-12-08' }, true, { expectRef: '2026-12-08' });
+await cronCase('L4 last_trading_day jünger als Referenztag (Ersatzwert Sa)', '2026-12-06T04:15:00Z', C04,
+  { generated: '2026-12-05T03:28:56Z', last_trading_day: '2026-12-05' }, true, { expectRef: '2026-12-04' });
+await cronCase('L5 last_trading_day kein gültiges Datum', '2026-12-09T04:15:00Z', C04,
+  { generated: '2026-12-08T22:10:00Z', last_trading_day: '2026-13-45' }, true, { expectRef: '2026-12-08' });
+// Auslesen nur aus dem meta-Block
+await cronCase('M1 Köder-Feld "generated"/"last_trading_day" vor meta', '2026-12-09T04:15:00Z', C04,
+  {}, true, { expectRef: '2026-12-08', raw: JSON.stringify({ schema: { documentation: { meta: 'x' } },
+    other: { generated: '2099-01-01T00:00:00Z', last_trading_day: '2026-12-08' },
+    meta: { generated: '2026-12-08T04:18:00Z', last_trading_day: '2026-12-07' } }) });
+await cronCase('M2 String mit Klammern und "meta" im meta-Block', '2026-12-09T04:15:00Z', C04,
+  {}, false, { expectRef: '2026-12-08', raw: JSON.stringify({ meta: { note: 'a } b { "meta": {', generated: '2026-12-08T22:10:00Z', last_trading_day: '2026-12-08' } }) });
+await cronCase('M3 generated Format ungültig', '2026-12-09T04:15:00Z', C04,
+  { generated: '2026-12-08 22:10', last_trading_day: '2026-12-08' }, true, { expectRef: '2026-12-08' });
 // Grenze 21:30 UTC und Cron 22:45
 await cronCase('G1 Di 21:29 UTC → Referenztag Mo', '2026-12-08T21:29:00Z', C22,
   { generated: '2026-12-08T04:18:00Z', last_trading_day: '2026-12-07' }, false, { expectRef: '2026-12-07' });
@@ -115,9 +137,25 @@ await cronCase('E3 KV-Lesefehler', '2026-12-09T04:15:00Z', C04,
 await statusCase('S1 /status frisch, kein Dispatch', '2026-12-09T04:15:00Z',
   { generated: '2026-12-08T22:10:00Z', last_trading_day: '2026-12-08' },
   (b) => b.isFresh === true && b.referenceDay === '2026-12-08' && b.holidayWarning === null);
-await statusCase('S2 /status nach Gültigkeit der Feiertagsliste', '2028-01-05T04:15:00Z',
+await statusCase('S2 /status 2028 ohne Warnung', '2028-01-05T04:15:00Z',
   { generated: '2028-01-04T22:10:00Z', last_trading_day: '2028-01-04' },
-  (b) => b.referenceDay === '2028-01-04' && typeof b.holidayWarning === 'string');
+  (b) => b.referenceDay === '2028-01-04' && b.holidayWarning === null);
+await statusCase('S3 /status nach Gültigkeit der Feiertagsliste', '2029-01-09T04:15:00Z',
+  { generated: '2029-01-08T22:10:00Z', last_trading_day: '2029-01-08' },
+  (b) => b.referenceDay === '2029-01-08' && typeof b.holidayWarning === 'string');
+// Optional: echter Archiv-Snapshot (gz) über SNAPSHOT=<pfad>, Prüfzeit SNAPSHOT_NOW
+if (process.env.SNAPSHOT) {
+  const { gunzipSync } = await import('node:zlib');
+  const raw = gunzipSync(readFileSync(process.env.SNAPSHOT)).toString();
+  setNow(process.env.SNAPSHOT_NOW || '2026-12-11T07:00:00Z'); calls.length = 0;
+  const t0 = performance.now();
+  const resp = await mod.fetch(new Request('https://watchdog.test/status'), envFor(raw), {});
+  const ms = performance.now() - t0;
+  const b = await resp.json();
+  const ok = calls.length === 0 && b.isFresh === true;
+  results.push(ok);
+  out(`${ok ? 'ok  ' : 'FAIL'} SNAP echter Snapshot ${process.env.SNAPSHOT} (${raw.length} Zeichen, ${ms.toFixed(1)} ms) | /status ${JSON.stringify(b)}`);
+}
 
 const okN = results.filter(Boolean).length;
 out(`\n${okN}/${results.length} wie erwartet; geprüfte Datei SHA-256 ${sha}; echte Netzaufrufe: 0 (fetch ersetzt)`);

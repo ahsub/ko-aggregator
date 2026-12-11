@@ -1,12 +1,14 @@
 /**
  * ko-watchdog — Cloudflare Worker
  * =====================================
- * Stand: SUITE №85 Phase 1 Teil 2 (11.12.2026) — Frischeprüfung nach
- * Referenz-Handelstag statt nach UTC-Kalendertag.
+ * Stand: SUITE №85 Phase 1 Teil 2 (11.12.2026, nach REVIEW-01) — Frischeprüfung
+ * nach Referenz-Handelstag statt nach UTC-Kalendertag.
  *
  * Logik:
- *   1. Liest master_market_data aus KV und daraus meta.generated (ISO-Zeit-
- *      stempel) und meta.last_trading_day (YYYY-MM-DD; fehlt bei alten Ständen).
+ *   1. Liest master_market_data aus KV und daraus den Block "meta" (erstes
+ *      Objekt unter dem Schlüssel "meta", das "generated" enthält; nur dieser
+ *      Block wird geparst): meta.generated (ISO-Zeitstempel, Format geprüft) und
+ *      meta.last_trading_day (YYYY-MM-DD; fehlt bei alten Ständen).
  *   2. Bestimmt den Referenz-Handelstag R für den Prüfzeitpunkt (UTC):
  *        - Ab 21:30 UTC gilt der aktuelle UTC-Tag als Kandidat, vorher der
  *          Vortag (21:30 UTC = Ende des Schutzfensters der Session-Schranke im
@@ -15,10 +17,18 @@
  *          gegangen (Wochenende und US_HOLIDAYS ausgenommen).
  *   3. Frisch, wenn BEIDES gilt:
  *        a) meta.generated >= R T21:30:00Z (Lauf nach Ende der Sitzung von R)
- *        b) meta.last_trading_day >= R (falls vorhanden; sonst nur a)
+ *        b) meta.last_trading_day == R (falls vorhanden; sonst nur a)
+ *      b) ist ein zusätzlicher Filter, kein Nachweis: Der Aggregator setzt
+ *      last_trading_day aus dem letzten SPY-Tagesbalken, fällt bei einem
+ *      Abruffehler aber auf das Kalenderdatum zurück (market_aggregator.py
+ *      get_last_trading_day()). In diesem Fall wirkt nur a) — das ist nicht
+ *      schwächer als die Prüfung vor Teil 2 (nur generated). Abhilfe über eine
+ *      Herkunftskennung im Aggregator ist ein eigener Arbeitspunkt.
  *   4. Frisch → nichts tun. Nicht frisch → workflow_dispatch.
  *
  * Gilt für jeden Cron-Ausdruck gleich; der Cron-Ausdruck wird nur protokolliert.
+ * Hinweis Cloudflare-Cron: Wochentag 1 = Sonntag, 7 = Samstag (anders als
+ * GitHub Actions); "1-5" ist So–Do, "1-6" So–Fr.
  * Die Zeitpläne selbst werden in einem eigenen Teil von Phase 1 korrigiert.
  * Ein Dispatch während Mo–Fr 13:00–21:30 UTC wird vom Workflow (Session-
  * Schranke, Phase 1 Teil 1) übersprungen.
@@ -35,20 +45,24 @@
  */
 
 // NYSE-Börsenfeiertage (ganztägig geschlossen), yyyy-mm-dd.
-// Gleiche Liste wie axel-scanner v519.1 (uiq-tracker #91), Quelle
-// nyse.com/markets/hours-calendars, abgerufen 09.12.2026.
-// Vor Ablauf von US_HOLIDAYS_VALID_THROUGH um das Folgejahr ergänzen; danach
-// gilt jeder Werktag als Handelstag (an Feiertagen ggf. ein überflüssiger,
-// durch Dedupe folgenloser Dispatch) und das Protokoll warnt.
+// 2025–2027 wie axel-scanner v519.1 (uiq-tracker #91); 2028 ergänzt.
+// Quelle nyse.com/markets/hours-calendars, abgerufen 09.12. und 11.12.2026
+// (2028: Neujahr fällt auf Samstag und wird nicht nachgeholt).
+// Vor Ablauf von US_HOLIDAYS_VALID_THROUGH um das Folgejahr ergänzen. Danach
+// gilt jeder Werktag als Handelstag: An einem Feiertag kann ein zusätzlicher
+// Lauf ausgelöst werden (Track-Record-Snapshot wird dedupliziert, Laufkosten
+// fallen an); das Protokoll und /status warnen.
 const US_HOLIDAYS = [
   "2025-01-01", "2025-01-20", "2025-02-17", "2025-04-18", "2025-05-26",
   "2025-06-19", "2025-07-04", "2025-09-01", "2025-11-27", "2025-12-25",
   "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
   "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
   "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
-  "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"
+  "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+  "2028-01-17", "2028-02-21", "2028-04-14", "2028-05-29", "2028-06-19",
+  "2028-07-04", "2028-09-04", "2028-11-23", "2028-12-25"
 ];
-const US_HOLIDAYS_VALID_THROUGH = "2027-12-31";
+const US_HOLIDAYS_VALID_THROUGH = "2028-12-31";
 
 // Ende des Schutzfensters der Session-Schranke (market-aggregator.yml), UTC.
 const SESSION_CUTOFF_HHMM = "21:30";
@@ -90,7 +104,7 @@ async function runWatchdog(env, cron) {
   try {
     const f = await checkFreshness(env, now);
     log.push(`Referenz-Handelstag: ${f.referenceDay} | erwartet generated >= ${f.requiredGenerated}` +
-             ` und last_trading_day >= ${f.referenceDay}`);
+             ` und last_trading_day = ${f.referenceDay}`);
     log.push(`KV generated: ${f.generated ?? "nicht lesbar"} | last_trading_day: ${f.lastTradingDay ?? "nicht vorhanden"}`);
     if (f.holidayWarning) log.push(`WARNUNG: ${f.holidayWarning}`);
     if (f.error) log.push(`Hinweis: ${f.error}`);
@@ -151,28 +165,79 @@ async function checkFreshness(env, now) {
              reason: "master_market_data fehlt", error: "master_market_data nicht im KV" };
   }
 
-  // master_market_data ist mehrere MB — kein vollständiges Parsen. Der erste
-  // Treffer liegt im meta-Block am Dateianfang (geprüft am Archiv-Snapshot
-  // uiq-archive data/snapshots/2026-12-11_04.json.gz: "generated" und
-  // "last_trading_day" zuerst im meta-Block, "last_trading_day" nur dort).
-  const g = raw.match(/"generated"\s*:\s*"([^"]+)"/);
-  const l = raw.match(/"last_trading_day"\s*:\s*"(\d{4}-\d{2}-\d{2})/);
-  const generated = g ? g[1] : null;
-  const lastTradingDay = l ? l[1] : null;
+  // master_market_data ist mehrere MB — kein vollständiges Parsen. Gesucht
+  // wird das erste Objekt unter dem Schlüssel "meta", das "generated" enthält;
+  // nur dieses Objekt wird geparst. Ein String-Wert "meta" (z. B. in
+  // schema.documentation) oder ein gleichnamiges Feld in einem anderen Block
+  // wird so nicht verwendet.
+  const meta = extractMeta(raw);
+  if (!meta) {
+    return { ...base, isFresh: false, generated: null, lastTradingDay: null,
+             reason: "meta-Block nicht gefunden", error: "Parse-Fehler: kein meta-Objekt mit generated" };
+  }
+  const generated = typeof meta.generated === "string" ? meta.generated : null;
+  const lastTradingDay = typeof meta.last_trading_day === "string" ? meta.last_trading_day : null;
 
-  if (!generated) {
-    return { ...base, isFresh: false, generated: null, lastTradingDay,
-             reason: "generated nicht gefunden", error: "Parse-Fehler: generated-Feld nicht gefunden" };
+  if (!generated || !isIsoUtc(generated)) {
+    return { ...base, isFresh: false, generated, lastTradingDay,
+             reason: "generated fehlt oder Format ungültig", error: "generated nicht im Format YYYY-MM-DDTHH:MM:SSZ" };
+  }
+  if (lastTradingDay !== null && !isIsoDate(lastTradingDay)) {
+    return { ...base, isFresh: false, generated, lastTradingDay,
+             reason: "last_trading_day Format ungültig", error: "last_trading_day nicht im Format YYYY-MM-DD" };
   }
 
   const generatedOk = generated >= requiredGenerated;   // ISO-8601, lexikografisch vergleichbar
-  const ltdOk = lastTradingDay === null ? true : lastTradingDay >= referenceDay;
+  const ltdOk = lastTradingDay === null ? true : lastTradingDay === referenceDay;
   const isFresh = generatedOk && ltdOk;
   const reason = isFresh
     ? (lastTradingDay === null ? "generated nach Sitzungsende (last_trading_day fehlt)" : "generated und last_trading_day passen")
-    : (!generatedOk ? "generated vor Ende der Sitzung des Referenztags" : "last_trading_day älter als Referenztag");
+    : (!generatedOk ? "generated vor Ende der Sitzung des Referenztags"
+       : (lastTradingDay < referenceDay ? "last_trading_day älter als Referenztag"
+                                        : "last_trading_day jünger als Referenztag (Lauf während der Sitzung oder Ersatzwert)"));
 
   return { ...base, isFresh, generated, lastTradingDay, reason };
+}
+
+// Erstes Objekt unter einem Schlüssel "meta", das ein Feld "generated" hat.
+// Sucht die öffnende Klammer, ermittelt das schließende Gegenstück unter
+// Beachtung von Strings und Escapes und parst nur diesen Ausschnitt.
+function extractMeta(raw) {
+  const re = /"meta"\s*:\s*\{/g;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    const start = m.index + m[0].length - 1;
+    let depth = 0, inStr = false, end = -1;
+    for (let i = start; i < raw.length; i++) {
+      const c = raw[i];
+      if (inStr) {
+        if (c === "\\") { i++; continue; }
+        if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') { inStr = true; continue; }
+      if (c === "{") depth++;
+      else if (c === "}") { depth--; if (depth === 0) { end = i; break; } }
+    }
+    if (end < 0) return null;
+    try {
+      const obj = JSON.parse(raw.slice(start, end + 1));
+      if (obj && typeof obj === "object" && "generated" in obj) return obj;
+    } catch (_) { /* nächsten Treffer prüfen */ }
+  }
+  return null;
+}
+
+function isIsoUtc(s) {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(s)) return false;
+  const d = new Date(s);
+  return !isNaN(d.getTime()) && d.toISOString().slice(0, 19) + "Z" === s;
+}
+
+function isIsoDate(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(s + "T00:00:00Z");
+  return !isNaN(d.getTime()) && toDateString(d) === s;
 }
 
 // ─── GitHub workflow_dispatch ─────────────────────────────────────────────────
