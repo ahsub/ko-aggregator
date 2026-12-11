@@ -3,6 +3,7 @@
 
 Ein gruener Lauf soll bedeuten, dass die vorgesehenen Pruefungen tatsaechlich liefen:
   - mindestens MIN_EXECUTED ausgefuehrte (nicht uebersprungene) Tests,
+  - jede Datei der festen Soll-Liste REQUIRED_FILES ist vorhanden (REVIEW-04),
   - jede Testdatei tests/test_*.py hat mindestens einen bestandenen Testfall im Bericht
     (Suite-Integritaet: keine Datei faellt still heraus oder wird nur uebersprungen;
     REVIEW-02, REVIEW-03),
@@ -19,6 +20,19 @@ import sys
 import xml.etree.ElementTree as ET
 
 MIN_EXECUTED = 100
+REQUIRED_FILES = (  # feste Soll-Liste (REVIEW-04); neue Pflicht-Testdateien hier eintragen
+    "test_briefing_schritt1.py",
+    "test_cot_data_quality.py",
+    "test_data_integrity.py",
+    "test_dce_layer.py",
+    "test_dce_public.py",
+    "test_earnings_estimates_archive.py",
+    "test_earnings_status.py",
+    "test_leaderboard_meta.py",
+    "test_options_leaderboard_scores.py",
+    "test_regime.py",
+    "test_session_gate.py",
+)
 ALLOWED_SKIPS = {  # (Modul laut JUnit-classname, Testfunktion)
     ("tests.test_briefing_schritt1", "test_t9_invariance_context_and_gates"),
     ("tests.test_briefing_schritt1", "test_t10_prompt_end_to_end"),
@@ -53,6 +67,9 @@ def main(path, tests_dir="tests"):
     if unexpected:
         bad.append("nicht zugelassene Skips: " + ", ".join(unexpected))
     files = sorted(glob.glob(os.path.join(tests_dir, "test_*.py")))
+    absent = sorted(f for f in REQUIRED_FILES if not os.path.isfile(os.path.join(tests_dir, f)))
+    if absent:
+        bad.append("Pflicht-Testdateien fehlen: " + ", ".join(absent))
     expected = {os.path.splitext(f)[0].replace(os.sep, ".") for f in files}
     missing = sorted(m for m in expected if not any(s == m or s.startswith(m + ".") for s in modules_passed))
     print(f"Testdateien: {len(expected)}, mit bestandenem Test: {len(expected) - len(missing)}")
