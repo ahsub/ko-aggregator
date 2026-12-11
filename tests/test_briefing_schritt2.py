@@ -30,7 +30,7 @@ Geprueft:
 
 Lauf: python3 tests/test_briefing_schritt2.py   (oder pytest)
 """
-import sys, os, json, copy, logging, subprocess, tempfile, re
+import sys, os, json, logging, subprocess, tempfile, re
 from datetime import datetime, timezone, timedelta
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
