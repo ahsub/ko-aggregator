@@ -1306,7 +1306,31 @@ from pathlib import Path
 # ⚠️ Erneut gedriftet: v5.31.0–v5.36.0 (07./08.08.2026) wurden committet,
 # ohne diese Konstante mitzuziehen. Verlaessliche Codestand-Zuordnung im
 # Track Record laeuft seit 12.08.2026 ueber aggSha (GITHUB_SHA) in tr_layer.py.
-AGGREGATOR_VERSION = "5.48.0"
+AGGREGATOR_VERSION = "5.49.0"
+# v5.49.0 (11.12.2026): Morning-Briefing Schritt 1 (uiq-tracker #109, #114, #88; Muse-Zwischenbilanz
+# B5/B8/B12 + DIX). Nur Prompt-Text und DIX-ETF-Korb-Anzeige — KEINE Aenderung an MCM-Faktorwerten,
+# Signalen, Strategie-Gates, Scores, Regime oder tr:snap-Inhalt (in tr:snap aendern sich nur
+# aggVersion/aggSha wie bei jeder Version). Runde-2-neutral.
+#   (1) MCM-Faktoren vvix/skew bekommen ein Label (Rohwert + Z + Perzentil); value/signal unveraendert.
+#   (2) Prompt: HY-Spread und Net Liquidity formatiert statt rohem Dict-Dump (_fmt(dict) -> str(dict)).
+#   (3) HY: "signal" (Niveau-Regel) unveraendert; neu "signal_relative" nach der Z-Regel des
+#       Client-MCM (ko-indicators.json hy_spread: risk Z>=1.5, caution Z>=0.5); Prompt nennt beide.
+#       Nur KI-Text, kein Gate-Eingang (geprueft 11.12.2026, REVIEW-01 Punkt 3).
+#   (4) Prompt: VIX-Termstruktur als VIX3M/VIX mit den Baendern von classify_regime_v2 (0,98/1,05).
+#   (5) FINRA-CSV: Spalten per Kopfzeile (Layout seit 28.02.2011: Date|Symbol|ShortVolume|...);
+#       bisher Symbol in Spalte 0 angenommen -> nie ein Treffer -> stiller Fallback auf OAuth,
+#       der ohne Datumsfilter die aeltesten Zeilen liefert (Stand 2026-01-06). Pruefungen:
+#       Trailer = Datensatzanzahl, ein Datum = Dateidatum, Korb SPY/QQQ/IWM/DIA vollstaendig;
+#       Trailer 0 -> Vortag; Fehler -> ok=False mit Grund im Log. Kennzahl als DIX-Proxy
+#       beschrieben (Off-Exchange, volumengewichtet), proxy=True.
+#   (6) DIX-ETF-Korb mit mehr als DIX_ETF_MAX_MISSED_SESSIONS verpassten NYSE-Handelstagen,
+#       ohne/unlesbares oder kuenftiges Datum wird nicht ausgegeben (dixEtfBasket=None,
+#       dixEtfBasketStale*); Prompt nennt Datenstand, Korbgroesse oder n/v mit Grund.
+#   (7) Ablauf CSV -> Aktualitaet in _assemble_finra_dix() (testbar); CSV-Grund in
+#       dixEtfBasketCsvReason. OAuth-Ersatzweg (fetch_finra_dix, _finra_get_token) entfernt: lieferte
+#       ohne Datumsfilter nur die aeltesten Zeilen (Lauf 48773067240, Stand 2026-01-06). Server-Prompt nennt "dix" nur bei Quelle SqueezeMetrics (ein
+#       FINRA-Ersatzwert mit dixSource *_fallback erscheint dort nicht). CSV-Werte: nur endlich,
+#       nicht negativ, ShortVolume <= TotalVolume. FINRA-Funktionen nicht mehr "echter DIX".
 # v5.48.0 (06.10.2026): D26 Variante A-1 (Axel-Entscheidung 06.10.2026) — REIN DIAGNOSTISCH.
 # D26 (P0): in Nacht-/Frueh-Laeufen liefert yfinance eine letzte Tageszeile mit Datum und
 # Volumen, aber Open/High/Low/Close = NaN. Folge in process_ticker(): price = Schluss des
@@ -7852,21 +7876,6 @@ def calc_macro_zscores(mse_history: dict, pcr: dict = None, vix_term: dict = Non
     return result
 
 
-def _finra_get_token(client_id: str, client_secret: str) -> str:
-    """OAuth2 Client-Credentials-Flow für die FINRA API Platform.
-    Token ist laut FINRA-Doku ca. 12h gültig (expires_in in Sekunden).
-    Sollte pro Aggregator-Lauf einmal geholt werden (kein Caching zwischen
-    Läufen nötig — ein Run dauert Sekunden, nicht Stunden).
-    """
-    import base64 as b64
-    auth_str = b64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-    url = "https://ews.fip.finra.org/fip/rest/ews/oauth2/access_token?grant_type=client_credentials"
-    r = requests.post(url, headers={"Authorization": f"Basic {auth_str}"}, timeout=15)
-    r.raise_for_status()
-    data = r.json()
-    return data["access_token"]
-
-
 def resolve_company_name_to_ticker(name: str) -> dict:
     """Löst einen Firmennamen zu einem US-Ticker via Yahoo Finance Search auf.
     Serverseitig via requests — kein CORS-Proxy nötig (anders als im Frontend,
@@ -8055,134 +8064,10 @@ def build_sector_holdings(etf_ticker: str, xlsx_path: str, top_n: int = 15) -> d
     }
 
 
-def fetch_finra_dix() -> dict:
-    """Echter DIX (Dark Pool Index) via FINRA Query API — regShoDaily-Dataset.
-
-    v3 (10.07.2026, nach zwei Testläufen): Echte Feldnamen jetzt bekannt
-    (securitiesInformationProcessorSymbolIdentifier, totalParQuantity,
-    shortParQuantity, tradeReportDate, reportingFacilityCode, marketCode).
-    Ein Symbol kann MEHRERE Zeilen haben (je Marktzentrum/TRF) — werden
-    aufsummiert. Kein Datum im ersten Batch (5000 Zeilen) gefunden für unsere
-    4 Ticker → Pagination über mehrere Seiten statt Filter-Payload-Raten
-    (FINRA's compareFilter-Syntax bleibt unklar, GET+Pagination ist dokumentiert
-    und robust).
-
-    Methodik nach SqueezeMetrics-Whitepaper "Short is Long": Short-Volumen
-    relativ zum Gesamtvolumen, ETF-Korb (SPY/QQQ/IWM/DIA) als Marktbreite-Proxy.
-
-    Benötigt Secrets: FINRA_CLIENT_ID, FINRA_CLIENT_SECRET
-    """
-    import os
-
-    client_id = os.environ.get("FINRA_CLIENT_ID", "")
-    client_secret = os.environ.get("FINRA_CLIENT_SECRET", "")
-
-    if not client_id or not client_secret:
-        log.warning("  FINRA DIX: FINRA_CLIENT_ID/SECRET nicht gesetzt — übersprungen")
-        return {"ok": False, "reason": "keine Zugangsdaten"}
-
-    TICKERS = {"SPY", "QQQ", "IWM", "DIA"}
-    SYM_FIELD = "securitiesInformationProcessorSymbolIdentifier"
-    SHORT_FIELD = "shortParQuantity"
-    TOTAL_FIELD = "totalParQuantity"
-    DATE_FIELD = "tradeReportDate"
-
-    try:
-        token = _finra_get_token(client_id, client_secret)
-    except Exception as e:
-        log.warning(f"  FINRA OAuth2-Token-Fehler: {e}")
-        return {"ok": False, "reason": f"Token-Fehler: {str(e)[:150]}"}
-
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    data_url = "https://api.finra.org/data/group/otcMarket/name/regShoDaily"
-
-    all_rows = []
-    MAX_PAGES = 8
-    PAGE_SIZE = 5000
-
-    try:
-        for page in range(MAX_PAGES):
-            r = requests.get(data_url, headers=headers,
-                             params={"limit": PAGE_SIZE, "offset": page * PAGE_SIZE},
-                             timeout=30)
-            if r.status_code != 200:
-                log.warning(f"  FINRA regShoDaily Seite {page}: HTTP {r.status_code} — {r.text[:150]}")
-                break
-            rows = r.json()
-            if not isinstance(rows, list) or not rows:
-                break
-            all_rows.extend(rows)
-            total_hdr = r.headers.get("Record-Total")
-            log.info(f"  FINRA Seite {page}: {len(rows)} Zeilen (Record-Total Header: {total_hdr})")
-            if len(rows) < PAGE_SIZE:
-                break  # letzte Seite erreicht
-            # Sobald unsere Ticker in den bisherigen Zeilen auftauchen, reicht's
-            found_syms = {row.get(SYM_FIELD) for row in all_rows}
-            if TICKERS.issubset(found_syms):
-                log.info(f"  FINRA: alle 4 Ticker nach Seite {page} gefunden, breche Pagination ab")
-                break
-
-        if not all_rows:
-            return {"ok": False, "reason": "keine Zeilen über alle Seiten erhalten"}
-
-        # Neuestes Datum ermitteln (T+1-Meldeverzug — "heute" evtl. noch nicht da)
-        dates_seen = {row.get(DATE_FIELD) for row in all_rows if row.get(DATE_FIELD)}
-        latest_date = max(dates_seen) if dates_seen else None
-
-        # Pro Ticker über ALLE Marktzentren/TRFs summieren, nur neuestes Datum
-        total_short = 0.0
-        total_volume = 0.0
-        per_ticker = {}
-        matched_syms = set()
-
-        for row in all_rows:
-            sym = row.get(SYM_FIELD)
-            if sym not in TICKERS:
-                continue
-            if latest_date and row.get(DATE_FIELD) != latest_date:
-                continue
-            short_v = float(row.get(SHORT_FIELD) or 0)
-            total_v = float(row.get(TOTAL_FIELD) or 0)
-            if total_v <= 0:
-                continue
-            matched_syms.add(sym)
-            entry = per_ticker.setdefault(sym, {"short": 0.0, "total": 0.0})
-            entry["short"] += short_v
-            entry["total"] += total_v
-            total_short += short_v
-            total_volume += total_v
-
-        log.info(f"  FINRA DIX: {len(all_rows)} Zeilen total über {page+1} Seite(n), "
-                 f"neuestes Datum {latest_date}, {len(matched_syms)}/{len(TICKERS)} Ticker gefunden: {sorted(matched_syms)}")
-
-        if not matched_syms or total_volume == 0:
-            sample = all_rows[0] if all_rows else {}
-            return {"ok": False,
-                    "reason": f"Ticker nicht gefunden (Datum {latest_date}, {len(all_rows)} Zeilen durchsucht)",
-                    "sample_keys": list(sample.keys()), "n_rows": len(all_rows)}
-
-        for sym, v in per_ticker.items():
-            v["pct"] = round(v["short"] / v["total"] * 100, 2) if v["total"] else None
-
-        dix_pct = round(total_short / total_volume * 100, 2)
-        log.info(f"  FINRA DIX (echt): {dix_pct}% am {latest_date} "
-                 f"(Short {total_short:.0f} / Total {total_volume:.0f})")
-
-        return {
-            "ok": True,
-            "dix": dix_pct,
-            "date": latest_date,
-            "perTicker": per_ticker,
-            "basket": sorted(matched_syms),
-            "methodology": "ETF-Korb-Proxy (SPY/QQQ/IWM/DIA), Summe über alle Marktzentren/TRFs",
-            "source": "finra_regshodaily",
-            "proxy": False,
-        }
-
-    except Exception as e:
-        log.warning(f"  FINRA regShoDaily Fehler: {e}")
-        return {"ok": False, "reason": str(e)[:200]}
-
+# v5.49.0 (#114, REVIEW-04): fetch_finra_dix() (FINRA Query API, OAuth) und _finra_get_token()
+# entfernt. Der Weg lieferte ohne Datumsfilter nur die aeltesten Zeilen (Lauf 48773067240:
+# Stand 2026-01-06) und ist seit v5.49.0 nicht mehr im Ablauf. Wiederaufnahme nur neu, mit
+# Datumsfilter, vollstaendiger Pagination je Datum und Test gegen die echte API.
 
 
 def fetch_iv_percentile_data() -> dict:
@@ -8297,133 +8182,307 @@ def fetch_iv_percentile_data() -> dict:
     return lookup
 
 
-def fetch_finra_dix_csv(sp500_tickers: list = None) -> dict:
-    """Echter DIX (Dark Pool Index) via FINRA Reg SHO Daily CSV-Download.
+DIX_ETF_BASKET = ["SPY", "QQQ", "IWM", "DIA"]
 
-    STABILER als fetch_finra_dix() (kein OAuth2, kein Query-API-Parsing).
-    Direkt-Download: https://cdn.finra.org/equity/regsho/daily/CNMSshvol{DATE}.txt
-    Format: Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market|Date
-    Öffentlich, keine Credentials nötig, täglich aktualisiert.
+# v5.49.0 (#114, REVIEW-01): Aktualitaet des DIX-ETF-Korbs in NYSE-Handelstagen.
+# Ein Wert gilt als veraltet, wenn zwischen seinem Handelstag und dem heutigen
+# UTC-Tag (beide ausschliesslich) mehr als DIX_ETF_MAX_MISSED_SESSIONS
+# Handelstage liegen. 1 = eine verpasste Sitzung wird toleriert (FINRA stellt die
+# Datei bis 18:00 ET bereit; ein Lauf am Abend des Handelstags sieht ggf. nur die
+# Vortagesdatei). Feiertagsliste identisch mit workers/ko-watchdog/ko-watchdog.js
+# (Quelle nyse.com); nach DIX_US_HOLIDAYS_VALID_THROUGH zaehlt jeder Werktag.
+DIX_ETF_MAX_MISSED_SESSIONS = 1
+DIX_US_HOLIDAYS = frozenset([
+    "2025-01-01", "2025-01-20", "2025-02-17", "2025-04-18", "2025-05-26",
+    "2025-06-19", "2025-07-04", "2025-09-01", "2025-11-27", "2025-12-25",
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+    "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
+    "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+    "2028-01-17", "2028-02-21", "2028-04-14", "2028-05-29", "2028-06-19",
+    "2028-07-04", "2028-09-04", "2028-11-23", "2028-12-25",
+])
+DIX_US_HOLIDAYS_VALID_THROUGH = "2028-12-31"
 
-    Methodik (nach SqueezeMetrics Whitepaper "Short is Long"):
-      DIX = Σ(ShortVolume_i × Price_i) / Σ(TotalVolume_i × Price_i)
-      Σ über alle S&P 500 Komponenten
-      Dollar-gewichtet: größere Aktien (Apple, Nvidia) haben mehr Einfluss.
 
-    Normalisierung: tanh-Skalierung über 252T-Rolling-Window (analog SqueezeMetrics).
-    Ohne Normalisierung: roher Prozentwert (typisch 40-50%).
+def _finra_volumes_valid(short_v, total_v):
+    """v5.49.0 (REVIEW-02/03): gueltig nur endlich, nicht negativ, ShortVolume <= TotalVolume."""
+    return (math.isfinite(short_v) and math.isfinite(total_v)
+            and short_v >= 0 and total_v >= 0 and short_v <= total_v)
 
-    sp500_tickers: Liste der S&P 500 Ticker aus build_ticker_universe() oder
-                   dem IWV-Universum. Wenn None: nur ETF-Proxy (SPY/QQQ/IWM/DIA).
 
-    Source: https://cdn.finra.org/equity/regsho/daily/
+def _finra_csv_columns(header):
+    """v5.49.0 (#114): Spaltenindizes (Symbol, ShortVolume, TotalVolume, Date|None)
+    aus der FINRA-Kopfzeile; None, wenn Pflichtspalten fehlen."""
+    names = ["".join(h.replace("\ufeff", "").split()).lower() for h in (header or "").split("|")]
+    try:
+        i_sym = names.index("symbol")
+        i_short = names.index("shortvolume")
+        i_total = names.index("totalvolume")
+    except ValueError:
+        return None
+    i_date = names.index("date") if "date" in names else None
+    return i_sym, i_short, i_total, i_date
+
+
+def _parse_finra_cnms(text, basket, file_date):
+    """v5.49.0 (#114, REVIEW-01): FINRA Reg-SHO-Tagesdatei pruefen und den Korb auslesen.
+
+    Layout (finra.org, DailyShortSaleVolumeFileLayout.pdf, gueltig seit 28.02.2011):
+    Kopfzeile Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market, je Wertpapier
+    eine Zeile, letzte Zeile = Trailer mit der Anzahl der Datensaetze; Tag ohne Daten:
+    nur Kopfzeile und Trailer 0.
+    Rueckgabe: {"status": "ok"|"empty"|"error", ...}
+      ok    -> "ticker_data" {sym: {short, total}}, "records", "date" (YYYY-MM-DD)
+      empty -> Trailer 0 (z. B. Feiertag); Aufrufer nimmt den Vortag
+      error -> "reason": unbekannte Kopfzeile, fehlender/abweichender Trailer,
+               Datum abweichend oder uneinheitlich, Korb unvollstaendig
+    """
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    if not lines:
+        return {"status": "error", "reason": "leere Datei"}
+    cols = _finra_csv_columns(lines[0])
+    if cols is None:
+        return {"status": "error", "reason": f"Kopfzeile unbekannt: {lines[0][:120]}"}
+    i_sym, i_short, i_total, i_date = cols
+    if i_date is None:
+        return {"status": "error", "reason": "Kopfzeile ohne Spalte Date"}
+
+    trailer = lines[-1] if len(lines) >= 2 else ""
+    if "|" in trailer or not trailer.isdigit():
+        return {"status": "error", "reason": f"Trailer fehlt oder unlesbar: {trailer[:40]!r}"}
+    expected = int(trailer)
+    records = lines[1:-1]
+    if len(records) != expected:
+        return {"status": "error",
+                "reason": f"Datei unvollstaendig: {len(records)} Datensaetze, Trailer {expected}"}
+    if expected == 0:
+        return {"status": "empty", "records": 0}
+
+    need = max(i_sym, i_short, i_total, i_date)
+    dates = set()
+    ticker_data = {}
+    for line in records:
+        parts = line.split("|")
+        if len(parts) <= need:
+            return {"status": "error", "reason": f"Datensatz mit zu wenigen Spalten: {line[:60]!r}"}
+        dates.add(parts[i_date].strip())
+        sym = parts[i_sym].strip().upper()
+        if sym not in basket:
+            continue
+        try:
+            short_v = float(parts[i_short])
+            total_v = float(parts[i_total])
+        except ValueError:
+            return {"status": "error", "reason": f"Zahlenformat {sym}: {line[:60]!r}"}
+        # REVIEW-02: float() akzeptiert nan/inf.
+        if not _finra_volumes_valid(short_v, total_v):
+            return {"status": "error", "reason": f"Wert ungueltig {sym}: {line[:60]!r}"}
+        if total_v == 0:
+            continue
+        e = ticker_data.setdefault(sym, {"short": 0.0, "total": 0.0})
+        e["short"] += short_v
+        e["total"] += total_v
+
+    if dates != {file_date}:
+        return {"status": "error",
+                "reason": f"Datum in der Datei {sorted(dates)[:3]} statt {file_date}"}
+    missing = sorted(set(basket) - set(ticker_data))
+    if missing:
+        return {"status": "error", "reason": f"Korb unvollstaendig, fehlt: {missing}"}
+    d = file_date
+    return {"status": "ok", "ticker_data": ticker_data, "records": expected,
+            "date": f"{d[:4]}-{d[4:6]}-{d[6:8]}"}
+
+
+def _nyse_sessions_between(day_from, day_to):
+    """Anzahl NYSE-Handelstage strikt zwischen day_from und day_to (date-Objekte)."""
+    from datetime import timedelta as _td
+    n, d = 0, day_from + _td(days=1)
+    while d < day_to:
+        iso = d.isoformat()
+        if d.weekday() < 5 and (iso > DIX_US_HOLIDAYS_VALID_THROUGH or iso not in DIX_US_HOLIDAYS):
+            n += 1
+        d += _td(days=1)
+    return n
+
+
+def _dix_etf_staleness(date_str, now_utc=None):
+    """(verpasste Handelstage, Grund|None). Grund gesetzt = nicht verwendbar."""
+    from datetime import datetime as _dt, timezone as _tz
+    if not date_str:
+        return None, "ohne Datum"
+    try:
+        day = _dt.strptime(str(date_str).replace("-", ""), "%Y%m%d").date()
+    except ValueError:
+        return None, f"Datum unlesbar ({date_str})"
+    now = (now_utc or _dt.now(_tz.utc)).date()
+    if day > now:
+        return None, f"Datum in der Zukunft ({date_str})"
+    if now.isoformat() > DIX_US_HOLIDAYS_VALID_THROUGH:
+        log.warning(f"  DIX_US_HOLIDAYS nur bis {DIX_US_HOLIDAYS_VALID_THROUGH} gepflegt — "
+                    f"Feiertage danach zaehlen als Handelstage")
+    missed = _nyse_sessions_between(day, now)
+    if missed > DIX_ETF_MAX_MISSED_SESSIONS:
+        return missed, f"veraltet ({missed} Handelstage seit {date_str})"
+    return missed, None
+
+
+def _dix_etf_age_guard(finra_dix, dix_gex, now_utc=None):
+    """v5.49.0 (#114): Ein FINRA-Ergebnis, das nach _dix_etf_staleness nicht verwendbar
+    ist, wird verworfen; Wert/Datum/Quelle/Grund landen in dix_gex["dixEtfBasketStale*"].
+    Gibt das (ggf. ersetzte) finra_dix zurueck."""
+    if not finra_dix.get("ok"):
+        return finra_dix
+    missed, why = _dix_etf_staleness(finra_dix.get("date"), now_utc)
+    if why is None:
+        return finra_dix
+    log.warning(f"  FINRA DIX nicht ausgegeben: {finra_dix.get('dix')}% am {finra_dix.get('date')} — {why}")
+    dix_gex["dixEtfBasketStaleValue"] = finra_dix.get("dix")
+    dix_gex["dixEtfBasketStaleDate"] = finra_dix.get("date")
+    dix_gex["dixEtfBasketStaleSource"] = finra_dix.get("source")
+    dix_gex["dixEtfBasketStaleReason"] = why
+    return {"ok": False, "reason": why}
+
+
+def _assemble_finra_dix(dix_gex, csv_fn, now_utc=None):
+    """v5.49.0 (#114, REVIEW-02/03): DIX-Proxy (ETF-Korb) bestimmen und in dix_gex ablegen.
+
+    Einzige Quelle: FINRA-Reg-SHO-Tagesdatei (csv_fn = fetch_finra_dix_csv). Der fruehere
+    OAuth-Ersatzweg ist entfernt (v5.49.0): Er lieferte ohne Datumsfilter die aeltesten
+    Zeilen und konnte nie einen aktuellen Wert liefern (Lauf 48773067240). Scheitert die CSV-Datei, ist der Wert n/v; der Grund steht in
+    dixEtfBasketCsvReason und dixEtfBasketUnavailableReason.
+    Ablauf: CSV -> _dix_etf_age_guard -> nur ein vollstaendiger, aktueller Korb landet in
+    dixEtfBasket*. dix_gex["dix"] (SqueezeMetrics) wird nur befuellt, wenn es leer ist, und
+    dann mit dixSource "<quelle>_fallback" gekennzeichnet (bisheriges Verhalten; der
+    Server-Prompt nennt "dix" nur bei Quelle squeezemetrics ohne _fallback).
+    Rueckgabe: das verwendete finra_dix-Ergebnis."""
+    log.info("  FINRA DIX-Proxy: CSV (Reg SHO Tagesdatei)...")
+    try:
+        finra_dix = csv_fn(DIX_ETF_BASKET)
+    except Exception as _e:
+        finra_dix = {"ok": False, "reason": f"Ausnahme: {str(_e)[:200]}"}
+    if not finra_dix.get("ok"):
+        log.warning(f"  FINRA DIX CSV ohne Ergebnis: {finra_dix.get('reason')} — DIX-Proxy n/v")
+        dix_gex["dixEtfBasketCsvReason"] = finra_dix.get("reason")
+
+    finra_dix = _dix_etf_age_guard(finra_dix, dix_gex, now_utc)
+
+    if finra_dix.get("ok"):
+        dix_gex["dixEtfBasket"]            = finra_dix["dix"]
+        dix_gex["dixEtfBasketSource"]      = finra_dix.get("source", "finra_regsho_csv")
+        dix_gex["dixEtfBasketMethodology"] = finra_dix.get("methodology")
+        dix_gex["dixEtfBasketPerTicker"]   = finra_dix.get("perTicker")
+        dix_gex["dixEtfBasketSize"]        = finra_dix.get("basketSize", 0)
+        dix_gex["dixEtfBasketDate"]        = finra_dix.get("date")
+        if dix_gex.get("dix") is None:
+            dix_gex["dix"] = finra_dix["dix"]
+            dix_gex["dixSource"] = finra_dix.get("source", "finra_regsho_csv") + "_fallback"
+    else:
+        dix_gex["dixEtfBasketUnavailableReason"] = finra_dix.get("reason")
+        for k_src, k_dst in (("sample_keys", "dixEtfBasketDebugSampleKeys"),
+                             ("n_rows", "dixEtfBasketDebugNRows"),
+                             ("raw_sample", "dixEtfBasketDebugRawSample")):
+            if k_src in finra_dix:
+                dix_gex[k_dst] = finra_dix[k_src]
+    return finra_dix
+
+
+def fetch_finra_dix_csv(basket: list = None) -> dict:
+    """FINRA Off-Exchange-Short-Volume-Quote eines ETF-Korbs aus der Reg-SHO-Tagesdatei
+    (Consolidated NMS). Wird im System als „DIX (ETF-Korb)“ gefuehrt; es ist ein
+    DIX-Proxy, kein SqueezeMetrics-DIX.
+
+    Quelle: https://cdn.finra.org/equity/regsho/daily/CNMSshvol{YYYYMMDD}.txt
+    Layout und Pruefungen: _parse_finra_cnms(). Inhalt laut FINRA: Short-Sale- und
+    Short-Exempt-Volumen von Off-Exchange-Geschaeften, die an FINRA-Meldestellen
+    (TRF/ADF) gemeldet wurden — kein boersenweites Gesamtvolumen.
+
+    Kennzahl: Summe ShortVolume / Summe TotalVolume ueber den Korb (nach Volumen
+    gewichtet; keine Preis-Gewichtung, keine Normalisierung), in Prozent.
+    Gesucht wird vom Vortag (UTC) bis 6 Tage zurueck; eine Datei mit Trailer 0
+    (Tag ohne Daten) wird uebersprungen, eine fehlerhafte Datei beendet die Suche
+    mit ok=False (kein stiller Rueckgriff auf aeltere Tage).
+
+    v5.49.0: Bis v5.48.0 wurde Symbol in Spalte 0 erwartet (dort steht Date); die
+    Funktion lieferte deshalb nie ein Ergebnis (uiq-tracker #114).
     """
     from datetime import datetime, timedelta, timezone
-    import math
 
     BASE_URL = "https://cdn.finra.org/equity/regsho/daily/CNMSshvol{date}.txt"
-    HEADERS  = {
+    HEADERS = {
         "User-Agent": "Mozilla/5.0 (compatible; UIQ-Aggregator/5.0)",
         "Accept": "text/plain,*/*",
     }
-    # Fallback-Universum wenn keine Ticker übergeben
-    FALLBACK = {"SPY", "QQQ", "IWM", "DIA", "AAPL", "MSFT", "NVDA", "AMZN",
-                "META", "GOOGL", "TSLA", "BRK-B", "JPM", "UNH", "XOM",
-                "V", "MA", "HD", "PG", "LLY"}
-
-    universe = set(sp500_tickers or []) or FALLBACK
-
-    # ── Letzten verfügbaren Handelstag ermitteln (T+1 Meldeverzug) ───────────
+    basket = list(basket or DIX_ETF_BASKET)
     now = datetime.now(timezone.utc)
-    # Versuche heute und die letzten 5 Tage (Wochenenden, Feiertage)
+    skipped = []
+    parsed, url, check_date = None, None, None
     for days_back in range(1, 7):
         check_date = (now - timedelta(days=days_back)).strftime("%Y%m%d")
         url = BASE_URL.format(date=check_date)
         try:
             r = requests.get(url, headers=HEADERS, timeout=20)
-            if r.status_code == 200 and len(r.text) > 500:
-                break
-            log.debug(f"  FINRA DIX CSV: {check_date} nicht verfügbar (HTTP {r.status_code})")
         except Exception as e:
-            log.debug(f"  FINRA DIX CSV: {check_date} Fehler: {e}")
-    else:
-        return {"ok": False, "reason": "FINRA CSV nicht verfügbar (letzte 6 Tage)"}
-
-    log.info(f"  FINRA DIX CSV: {url}")
-
-    # ── CSV parsen ────────────────────────────────────────────────────────────
-    # Format: Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market|Date
-    # Letzte Zeile oft "Date|" Header-Wiederholung → überspringen
-    ticker_data = {}  # {sym: {short: float, total: float}}
-
-    for line in r.text.splitlines():
-        parts = line.strip().split("|")
-        if len(parts) < 4:
+            skipped.append(f"{check_date}: {str(e)[:60]}")
             continue
-        sym = parts[0].strip().upper()
-        if sym in ("SYMBOL", "DATE", "") or not sym.isalpha() and "-" not in sym:
+        if r.status_code != 200:
+            skipped.append(f"{check_date}: HTTP {r.status_code}")
             continue
-        if sym not in universe:
+        parsed = _parse_finra_cnms(r.text, basket, check_date)
+        if parsed["status"] == "empty":
+            skipped.append(f"{check_date}: Trailer 0")
+            parsed = None
             continue
-        try:
-            short_v = float(parts[1])
-            total_v = float(parts[3])
-        except (ValueError, IndexError):
-            continue
-        if total_v <= 0:
-            continue
-        entry = ticker_data.setdefault(sym, {"short": 0.0, "total": 0.0})
-        entry["short"] += short_v
-        entry["total"] += total_v
+        break
+    if parsed is None:
+        return {"ok": False, "reason": "FINRA CSV nicht verfügbar (letzte 6 Tage): " + "; ".join(skipped)}
+    if parsed["status"] != "ok":
+        return {"ok": False, "reason": f"FINRA CSV {check_date}: {parsed['reason']}", "url": url}
 
-    if not ticker_data:
-        return {
-            "ok": False,
-            "reason": f"Keine Universum-Ticker in FINRA-Datei gefunden (Datum: {check_date})",
-            "sample": r.text[:300],
-        }
-
-    # ── Dollar-gewichteter DIX ────────────────────────────────────────────────
-    # Echte Dollar-Gewichtung: ShortVolume × Price / TotalVolume × Price
-    # Vereinfachung ohne Live-Preise: gleichgewichtetes Short-Volume-Ratio
-    # (gleiche Qualität wie SqueezeMetrics ETF-Proxy, besser als 4-Ticker-Version)
+    log.info(f"  FINRA DIX CSV: {url} ({parsed['records']} Datensaetze, Trailer geprueft)")
+    ticker_data = parsed["ticker_data"]
     total_short_vol = sum(v["short"] for v in ticker_data.values())
-    total_vol       = sum(v["total"] for v in ticker_data.values())
+    total_vol = sum(v["total"] for v in ticker_data.values())
+    dix_raw = total_short_vol / total_vol * 100
 
-    if total_vol == 0:
-        return {"ok": False, "reason": "Gesamtvolumen null"}
-
-    dix_raw = total_short_vol / total_vol * 100  # in Prozent, typisch 40-50%
-
-    # Rohe Short-Ratio je Ticker
     per_ticker = {
-        sym: {
-            "short": v["short"],
-            "total": v["total"],
-            "pct":   round(v["short"] / v["total"] * 100, 2),
-        }
+        sym: {"short": v["short"], "total": v["total"],
+              "pct": round(v["short"] / v["total"] * 100, 2)}
         for sym, v in ticker_data.items()
     }
-
     log.info(
-        f"  FINRA DIX CSV ✅: {round(dix_raw, 2)}% am {check_date} | "
-        f"{len(ticker_data)}/{len(universe)} Ticker | "
+        f"  FINRA DIX CSV ✅: {round(dix_raw, 2)}% am {parsed['date']} | "
+        f"{len(ticker_data)}/{len(basket)} Ticker | "
         f"Short {total_short_vol:.0f} / Total {total_vol:.0f}"
     )
-
     return {
         "ok":          True,
         "dix":         round(dix_raw, 2),
-        "date":        check_date,
+        "date":        parsed["date"],
         "perTicker":   per_ticker,
         "basket":      sorted(ticker_data.keys()),
         "basketSize":  len(ticker_data),
-        "methodology": "FINRA Reg SHO Daily CSV, dollar-gewichtet (ShortVol/TotalVol), "
-                       f"{len(ticker_data)} Universum-Ticker",
+        "methodology": "FINRA Reg SHO Daily (Consolidated NMS), Off-Exchange: Summe ShortVolume / "
+                       f"Summe TotalVolume über {len(ticker_data)} ETFs (volumengewichtet)",
         "source":      "finra_regsho_csv",
-        "proxy":       False,
+        "proxy":       True,
         "url":         url,
     }
+
+
+def _hy_signal_level(level):
+    """Bisherige Niveau-Regel (unveraendert): >5 % STRESS, >4 % erhöht."""
+    return "STRESS" if level > 5.0 else "erhöht" if level > 4.0 else "normal"
+
+
+def _hy_signal_relative(z):
+    """v5.49.0 (#88): relative Lage nach der Z-Regel des Client-MCM
+    (ko-indicators.json hy_spread: risk Z>=1.5, caution Z>=0.5), hier mit den
+    Begriffen der Niveau-Regel: STRESS / erhöht / normal."""
+    if not isinstance(z, (int, float)):
+        return None
+    return "STRESS" if z >= 1.5 else "erhöht" if z >= 0.5 else "normal"
 
 
 def fetch_fred_macro() -> dict:
@@ -8495,8 +8554,13 @@ def fetch_fred_macro() -> dict:
                 "zscore":     z,
                 "percentile": p,
                 "n_obs":      len(hy),
-                "signal":     ("STRESS" if hy[-1][1] > 5.0 else
-                               "erhöht" if hy[-1][1] > 4.0 else "normal"),
+                # "signal" bleibt die Niveau-Regel (unveraendert; der Client zeigt es
+                # im Label neben seinem eigenen Z-Signal, s. REVIEW-01 Punkt 3).
+                # v5.49.0 (#88): zusaetzlich die relative Lage nach derselben
+                # Z-Regel wie das Client-MCM (ko-indicators.json hy_spread:
+                # risk Z>=1.5, caution Z>=0.5). Nur Server-Prompt, kein Gate-Eingang.
+                "signal":          _hy_signal_level(hy[-1][1]),
+                "signal_relative": _hy_signal_relative(z),
                 "ok":         True,
             }
             log.info(f"  FRED HY-Spread: {hy[-1][1]:.2f}% (Z={z}, P{p}) — {result['hy_spread']['signal']}")
@@ -9769,6 +9833,21 @@ def calc_mcm_bull_indicator(market: dict, hist_data: dict, ios_market: dict) -> 
     return round(total_score / max_score * 100)
 
 
+def _mcm_label_zp(name, d, basis):
+    """v5.49.0 (#109): Prompt-Label 'NAME: Rohwert Indexpunkte (Z-Score z, Perzentil p, n Tage;
+    Signal aus basis)'. Fehlt der Rohwert, steht 'Indexstand n/v' — das Label wird immer
+    gesetzt, damit der Prompt nie 'vvix: <Z-Score>' ausgibt (REVIEW-01 Punkt 2)."""
+    d = d or {}
+    cur = d.get("current")
+    z = d.get("zscore")
+    p = d.get("percentile")
+    cur_txt = f"{cur} Indexpunkte" if isinstance(cur, (int, float)) else "Indexstand n/v"
+    z_txt = f"{z:+.2f}" if isinstance(z, (int, float)) else "n/v"
+    p_txt = f"{p}" if isinstance(p, (int, float)) else "n/v"
+    n_txt = f", {d.get('n_days')} Tage" if d.get("n_days") else ""
+    return f"{name}: {cur_txt} (Z-Score {z_txt}, Perzentil {p_txt}{n_txt}; Signal aus {basis})"
+
+
 def build_server_market_context(master):
     """market_context serverseitig — Pendant zu buildMarketContext() im JS-Port.
     Faktoren (14 + 3 Calendar):
@@ -9810,8 +9889,14 @@ def build_server_market_context(master):
             risk.append(fid)
 
     _add("vix",        vt.get("vix"),           _MCM_SIGNAL_RULES["vix"])
-    _add("vvix",        (zsc.get("vvix") or {}).get("zscore"), _MCM_SIGNAL_RULES["vvix"])
-    _add("skew",        (zsc.get("skew") or {}).get("percentile"), _MCM_SIGNAL_RULES["skew"])
+    # v5.49.0 (#109/B8): value/signal unveraendert (Z bzw. Perzentil); nur Label, damit der
+    # Prompt nicht "vvix: 0.41" ausgibt und die KI den Z-Score als Indexstand liest.
+    _vv = zsc.get("vvix") or {}
+    _sk = zsc.get("skew") or {}
+    _add("vvix",        _vv.get("zscore"), _MCM_SIGNAL_RULES["vvix"],
+         label=_mcm_label_zp("VVIX", _vv, "Z-Score"))
+    _add("skew",        _sk.get("percentile"), _MCM_SIGNAL_RULES["skew"],
+         label=_mcm_label_zp("SKEW", _sk, "Perzentil"))
     _add("pcr",         pcr_d.get("pcr"),        _MCM_SIGNAL_RULES["pcr"])
     _add("fear_greed",  fg.get("score"),         _MCM_SIGNAL_RULES["fear_greed"])
 
@@ -9949,6 +10034,72 @@ def calc_server_strategy_gates(regime, ctx):
 
 
 
+def _nv(v):
+    """None/fehlend -> 'n/v' (dict.get liefert bei explizitem None kein Default)."""
+    return "n/v" if v is None else v
+
+
+def _prompt_line_hy(hy):
+    """v5.49.0 (#109/B5, #88): HY-Spread als lesbare Zeile statt str(dict); Niveau-Signal
+    und relative Lage (Z-Regel des MCM) getrennt benannt."""
+    if not isinstance(hy, dict) or not hy.get("ok"):
+        return "HY-Spread: n/v"
+    z = hy.get("zscore")
+    z_txt = f"{z:+.2f}" if isinstance(z, (int, float)) else "n/v"
+    line = (f"HY-Spread (ICE BofA US High Yield): {_nv(hy.get('current'))} % "
+            f"(Stand {_nv(hy.get('date'))}; Z-Score {z_txt}, Perzentil {_nv(hy.get('percentile'))} "
+            f"über {_nv(hy.get('n_obs'))} Beobachtungen) → Niveau-Signal: {_nv(hy.get('signal'))}")
+    if hy.get("signal_relative") is not None:
+        line += f"; relative Lage (Z-Regel wie MCM): {hy.get('signal_relative')}"
+    return line
+
+
+def _prompt_line_net_liquidity(nl):
+    """v5.49.0 (#109): Net Liquidity als lesbare Zeile statt str(dict)."""
+    if not isinstance(nl, dict) or not nl.get("ok"):
+        return "Net Liquidity (Fed): n/v"
+    t = nl.get("trend_4w")
+    t_txt = f"{t:+.1f}" if isinstance(t, (int, float)) else "n/v"
+    return (f"Net Liquidity (Fed-Bilanz − TGA − RRP): {_nv(nl.get('current'))} Mrd USD "
+            f"(Stand {_nv(nl.get('date'))}; 4-Wochen-Trend {t_txt} Mrd USD) → {_nv(nl.get('signal'))}")
+
+
+def _prompt_line_vix_term(vt):
+    """v5.49.0 (#109/B12): Termstruktur als VIX3M/VIX mit den Baendern von
+    classify_regime_v2 (<0,98 / 0,98–1,05 / >=1,05). Das Legacy-Feld vt["ratio"]
+    (VIX/VIX3M) und vt["structure"] bleiben im Master unveraendert."""
+    vix, v3 = (vt or {}).get("vix"), (vt or {}).get("vix3m")
+    if not isinstance(vix, (int, float)) or not isinstance(v3, (int, float)) or vix <= 0:
+        return "VIX-Termstruktur: n/v"
+    r = round(v3 / vix, 3)
+    if r < 0.98:
+        band = "invers/Backwardation (Band < 0,98)"
+    elif r < 1.05:
+        band = "flach (Band 0,98–1,05)"
+    else:
+        band = "Contango (Band ≥ 1,05)"
+    lage = "VIX über VIX3M" if vix > v3 else ("VIX unter VIX3M" if vix < v3 else "VIX gleich VIX3M")
+    return (f"VIX-Termstruktur: VIX3M/VIX = {r} → {band}; {lage} "
+            f"(Bänder wie Regime-Formel classify_regime_v2)")
+
+
+def _prompt_line_dix_etf(dix_gex):
+    """v5.49.0 (#114): DIX ETF-Korb nur mit Datenstand und Korbgroesse; sonst immer
+    eine ausdrueckliche n/v-Zeile (REVIEW-01 Punkt 4)."""
+    dg = dix_gex or {}
+    if dg.get("dixEtfBasket") is not None:
+        basket = dg.get("dixEtfBasketPerTicker") or {}
+        size = dg.get("dixEtfBasketSize") or len(basket) or "?"
+        names = "/".join(sorted(basket)) if basket else "SPY/QQQ/IWM/DIA"
+        return (f"DIX-Proxy (ETF-Korb {names}, {size} ETFs; FINRA Off-Exchange-Short-Volume-Quote, "
+                f"{_nv(dg.get('dixEtfBasketSource'))}, Stand {_nv(dg.get('dixEtfBasketDate'))}): "
+                f"{dg.get('dixEtfBasket')}%")
+    why = dg.get("dixEtfBasketStaleReason") or dg.get("dixEtfBasketUnavailableReason")
+    stand = f" (letzter Datenstand {dg.get('dixEtfBasketStaleDate')})" if dg.get("dixEtfBasketStaleDate") else ""
+    return (f"DIX (ETF-Korb): n/v{stand}" + (f" — {why}" if why else "")
+            + ". NIEMALS einen Wert nennen oder schätzen.")
+
+
 def generate_daily_snapshot(master):
     """Generiert das Morning Briefing serverseitig via Anthropic API.
 
@@ -10043,19 +10194,24 @@ def generate_daily_snapshot(master):
             mlines.append(f"VIX: {_fmt(vix_term.get('vix'))}")
         if vix_term.get("vix3m") is not None:
             mlines.append(f"VIX3M: {_fmt(vix_term.get('vix3m'))}")
+        if vix_term.get("vix") is not None and vix_term.get("vix3m") is not None:
+            mlines.append(_prompt_line_vix_term(vix_term))
         # BUGFIX: PCR-Schema hat nur einen Blended-Wert (pcr["pcr"]), keine Equity/Index-Trennung
         if pcr_d.get("pcr") is not None:
             mlines.append(f"Put/Call-Ratio: {_fmt(pcr_d.get('pcr'))} ({pcr_d.get('signal', '—')})")
         # NEU (15.08.2026): DIX/GEX (SqueezeMetrics, SPY-marktweit) - bisher komplett
         # gefehlt, obwohl Rohdaten laengst im master-Dict vorlagen (§5, s.o.).
-        if dix_gex.get("dix") is not None:
+        # v5.49.0 (REVIEW-02): nur bei Quelle SqueezeMetrics (wie Client index.html);
+        # ein FINRA-Ersatzwert in "dix" (dixSource *_fallback) erscheint nicht unter diesem Namen.
+        if (dix_gex.get("dix") is not None and dix_gex.get("source") == "squeezemetrics"
+                and not str(dix_gex.get("dixSource") or "").endswith("_fallback")):
             mlines.append(f"DIX (SqueezeMetrics, SPY-marktweit): {_fmt(dix_gex.get('dix'))}%")
         if dix_gex.get("gex") is not None:
             mlines.append(f"GEX (SqueezeMetrics, Markt-Gamma): {_fmt(dix_gex.get('gex'), 3)} Mrd USD"
                           + (" [negativ = Gamma-Flip-Zone, erhoehtes Gap-Risiko]" if dix_gex.get("gex", 0) < 0 else ""))
-        if dix_gex.get("dixEtfBasket") is not None:
-            mlines.append(f"DIX (ETF-Korb-Heuristik, {dix_gex.get('dixEtfBasketSource', '-')}): "
-                          f"{_fmt(dix_gex.get('dixEtfBasket'))}%")
+        _dix_etf_line = _prompt_line_dix_etf(dix_gex)
+        if _dix_etf_line:
+            mlines.append(_dix_etf_line)
         # Fear & Greed — robuster Check: score muss vorhanden und eine Zahl sein
         fg_score = fg.get('score') if fg else None
         if fg_score is not None:
@@ -10071,8 +10227,8 @@ def generate_daily_snapshot(master):
         mlines += ["", "--- MAKRO ---"]
         fred = market.get("fredMacro", {})
         if fred:
-            mlines.append(f"HY-Spread: {_fmt(fred.get('hy_spread'))} %")
-            mlines.append(f"Net Liquidity (Fed): {_fmt(fred.get('net_liquidity'), 0)} Mrd USD")
+            mlines.append(_prompt_line_hy(fred.get("hy_spread")))
+            mlines.append(_prompt_line_net_liquidity(fred.get("net_liquidity")))
 
         mlines += ["", "--- ROHSTOFFE & FX ---"]
         for key, label in [("gold", "Gold"), ("oil_wti", "Oel WTI"), ("btc", "Bitcoin")]:
@@ -10931,52 +11087,10 @@ def main():
     log.info(f"  Berechne Makro Z-Scores + Perzentile (252T-Kontext)...")
     macro_zscores = calc_macro_zscores(mse_history, pcr, vix_term, vvix_skew_term)
 
-    # ── FINRA DIX (echt, statt SqueezeMetrics/Heuristik) ─────────────────────
-    # v5.34: CSV-Methode (Stufe 2) hat Vorrang — kein OAuth2, volle SP500-Breite
-    log.info(f"  FINRA DIX CSV (Reg SHO Direct Download, v5.34)...")
-    try:
-        # Universum: alle Stock-Ticker aus build_ticker_universe()
-        _sp500_set = [t for t in tickers if not t.endswith("-USD")]
-        finra_dix = fetch_finra_dix_csv(_sp500_set)
-    except Exception as _e:
-        log.warning(f"  FINRA DIX CSV fehlgeschlagen: {_e} — Fallback auf OAuth2")
-        finra_dix = {"ok": False, "reason": str(_e)[:200]}
-
-    # Fallback: OAuth2-Version wenn CSV scheitert
-    if not finra_dix.get("ok"):
-        log.info(f"  FINRA DIX OAuth2-Fallback...")
-        try:
-            finra_dix = fetch_finra_dix()
-        except Exception as _e:
-            log.warning(f"  FINRA DIX OAuth2 fehlgeschlagen: {_e}")
-            finra_dix = {"ok": False, "reason": str(_e)[:200]}
-
-    if finra_dix.get("ok"):
-        # Nicht mehr ueberschreiben: dix_gex["dix"] bleibt der squeezemetrics-
-        # Wert (klassische S&P-500-Methodik, seit 14.08.2026 zuverlaessig). Der
-        # FINRA-ETF-Korb-Wert (strukturell hoeher, andere Basis) wird separat
-        # unter dixEtfBasket* gefuehrt statt "dix" zu ersetzen.
-        # ACHTUNG (14.08.2026): Frontend (axel-scanner/index.html, 8 Stellen)
-        # prueft noch auf dixSource==='finra_regshodaily' fuer die alte ETF-
-        # Korb-Anzeige — Frontend-Anpassung bewusst als eigener Punkt fuer
-        # naechste Session zurueckgestellt, s. Uebergabeprotokoll.
-        dix_gex["dixEtfBasket"]            = finra_dix["dix"]
-        dix_gex["dixEtfBasketSource"]      = finra_dix.get("source", "finra_regsho_csv")
-        dix_gex["dixEtfBasketMethodology"] = finra_dix.get("methodology")
-        dix_gex["dixEtfBasketPerTicker"]   = finra_dix.get("perTicker")
-        dix_gex["dixEtfBasketSize"]        = finra_dix.get("basketSize", 0)
-        dix_gex["dixEtfBasketDate"]        = finra_dix.get("date")
-        if dix_gex.get("dix") is None:
-            dix_gex["dix"] = finra_dix["dix"]
-            dix_gex["dixSource"] = finra_dix.get("source", "finra_regsho_csv") + "_fallback"
-    else:
-        dix_gex["dixEtfBasketUnavailableReason"] = finra_dix.get("reason")
-        if "sample_keys" in finra_dix:
-            dix_gex["dixEtfBasketDebugSampleKeys"] = finra_dix["sample_keys"]
-        if "n_rows" in finra_dix:
-            dix_gex["dixEtfBasketDebugNRows"] = finra_dix["n_rows"]
-        if "raw_sample" in finra_dix:
-            dix_gex["dixEtfBasketDebugRawSample"] = finra_dix["raw_sample"]
+    # ── FINRA DIX-Proxy (ETF-Korb) ───────────────────────────────────────────
+    # v5.49.0 (#114): Ablauf in _assemble_finra_dix() (testbar): CSV -> bei Fehlschlag
+    # Aktualitaetspruefung -> Ablage unter dixEtfBasket* (OAuth-Ersatzweg nicht mehr im Ablauf).
+    _assemble_finra_dix(dix_gex, fetch_finra_dix_csv)
 
     # BUGFIX (16.07.2026, Axel-Anfrage): "ETF-Modul-Lösung" statt Einzelfall —
     # vorher nur XLK als Proof-of-Concept. Liste identisch zur bereits
