@@ -28,9 +28,7 @@ Geprueft (positive UND negative Faelle, Gegenprobe gegen den Vorgaengerstand):
       "vvix: <zahl>"/"skew: <zahl>"-Zeilen, Termstruktur-Zeile, Gates-Zeile wie BASE_REF.
       GEGENPROBE: der Prompt von BASE_REF enthaelt die Fehler (Dict-Dump, "vvix: ").
   T11 Aktive Kopie: generate_daily_snapshot ist die zweite Definition (die geaenderte).
-  T12 fetch_finra_dix (OAuth, nicht mehr im Ablauf; gemockt): Korb 3/4 -> ok=False; 4/4 -> ok;
-      nan/inf/negativ/Short > Total -> ok=False; Pagination mit aelterem Datum auf Seite 0 und
-      neuestem Datum verteilt auf Seite 0/1 bricht nicht zu frueh ab (REVIEW-03).
+  T12 OAuth-Ersatzweg entfernt (REVIEW-04): keine Funktion, kein Token-Helfer, keine API-URL.
   T13 Gesamtablauf _assemble_finra_dix (REVIEW-02/03): CSV ok; CSV fehlerhaft -> n/v mit Grund,
       KEIN OAuth-Aufruf (Netzwerksperre); CSV veraltet -> n/v; CSV-Ausnahme -> n/v;
       dix-Ersatz nur bei leerem "dix", gekennzeichnet "_fallback".
@@ -46,7 +44,7 @@ werden T9/T10 als SKIP gemeldet und NICHT als bestanden gezaehlt.
 BASE_REF: Git-Referenz des Vorgaengerstands (Standard e97f059, main vor v5.49.0).
 Lauf: python3 tests/test_briefing_schritt1.py   (oder pytest)
 """
-import sys, os, json, gzip, glob, ast, re, copy, logging, subprocess, types
+import sys, os, json, gzip, glob, ast, re, copy, logging, subprocess
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -472,53 +470,12 @@ def test_t11_active_copy():
 
 
 # ── T12 ──────────────────────────────────────────────────────────────────────
-class _JResp:
-    def __init__(self, rows):
-        self.status_code, self._rows, self.headers, self.text = 200, rows, {"Record-Total": str(len(rows))}, ""
-    def json(self):
-        return self._rows
-
-
-def test_t12_oauth_function():
-    def rows(syms, date="2026-12-10", sh=10, tot=20):
-        return [{"securitiesInformationProcessorSymbolIdentifier": s, "shortParQuantity": sh,
-                 "totalParQuantity": tot, "tradeReportDate": date} for s in syms]
-    env_old = {k: os.environ.get(k) for k in ("FINRA_CLIENT_ID", "FINRA_CLIENT_SECRET")}
-    tok_old, ps_old = ma._finra_get_token, None
-    os.environ["FINRA_CLIENT_ID"] = os.environ["FINRA_CLIENT_SECRET"] = "test-dummy"
-    ma._finra_get_token = lambda *a, **k: "dummy"
-    ALL = ["SPY", "QQQ", "IWM", "DIA"]
-    try:
-        r3 = _with_get(lambda *a, **k: _JResp(rows(ALL[:3])), ma.fetch_finra_dix)
-        r4 = _with_get(lambda *a, **k: _JResp(rows(ALL)), ma.fetch_finra_dix)
-        bad = {}
-        for sh, tot in (("nan", 20), (10, "inf"), (-1, 20), (30, 20)):
-            rr = rows(ALL)
-            rr[0]["shortParQuantity"], rr[0]["totalParQuantity"] = sh, tot
-            bad[(sh, tot)] = _with_get(lambda *a, rr=rr, **k: _JResp(rr), ma.fetch_finra_dix)
-        # Pagination: Seite 0 = alle 4 am 09.12. + SPY/QQQ am 10.12. (voll, 5000 Zeilen);
-        # Seite 1 = IWM/DIA am 10.12. Alte Abbruchregel haette nach Seite 0 abgebrochen.
-        filler = rows(["XXX"], "2026-12-09") * (5000 - 6)
-        page0 = rows(ALL, "2026-12-09") + rows(["SPY", "QQQ"]) + filler
-        page1 = rows(["IWM", "DIA"])
-        calls = []
-        def paged(url, params=None, **k):
-            calls.append(params["offset"])
-            return _JResp(page0 if params["offset"] == 0 else page1)
-        rp = _with_get(paged, ma.fetch_finra_dix)
-    finally:
-        ma._finra_get_token = tok_old
-        for k, v in env_old.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-    assert r3["ok"] is False and "Korb unvollstaendig" in r3["reason"], r3
-    assert r4["ok"] is True and r4["basketSize"] == 4 and r4["proxy"] is True and r4["date"] == "2026-12-10", r4
-    for k, v in bad.items():
-        assert v["ok"] is False and ("ungueltig" in v["reason"] or "Zahlenformat" in v["reason"]), (k, v)
-    assert calls == [0, 5000], calls
-    assert rp["ok"] is True and rp["date"] == "2026-12-10" and rp["basketSize"] == 4, rp
+def test_t12_oauth_removed():
+    """REVIEW-04: OAuth-Ersatzweg entfernt (Funktion und Token-Helfer), kein Aufruf, keine URL."""
+    assert not hasattr(ma, "fetch_finra_dix") and not hasattr(ma, "_finra_get_token")
+    src = open(os.path.join(HERE, "market_aggregator.py"), encoding="utf-8").read()
+    assert "api.finra.org" not in src and "ews.fip.finra.org" not in src
+    assert hasattr(ma, "fetch_finra_dix_csv")
 
 
 # ── T13 ──────────────────────────────────────────────────────────────────────
@@ -581,7 +538,7 @@ def test_t14_prompt_dix_naming():
     p = _capture_prompt(ma.generate_daily_snapshot, m_sq)
     assert "DIX (SqueezeMetrics, SPY-marktweit): 45.73%" in p and "DIX (ETF-Korb): n/v" in p
     src = open(os.path.join(HERE, "market_aggregator.py"), encoding="utf-8").read()
-    for fn in ("fetch_finra_dix", "fetch_finra_dix_csv", "_assemble_finra_dix", "_parse_finra_cnms"):
+    for fn in ("fetch_finra_dix_csv", "_assemble_finra_dix", "_parse_finra_cnms"):
         i = src.index(f"\ndef {fn}(")
         body = src[i:src.index("\ndef ", i + 5)]
         assert "Echter DIX" not in body and "(echt)" not in body, fn

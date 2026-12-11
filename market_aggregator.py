@@ -1327,8 +1327,8 @@ AGGREGATOR_VERSION = "5.49.0"
 #       ohne/unlesbares oder kuenftiges Datum wird nicht ausgegeben (dixEtfBasket=None,
 #       dixEtfBasketStale*); Prompt nennt Datenstand, Korbgroesse oder n/v mit Grund.
 #   (7) Ablauf CSV -> Aktualitaet in _assemble_finra_dix() (testbar); CSV-Grund in
-#       dixEtfBasketCsvReason. OAuth-Ersatzweg fetch_finra_dix nicht mehr im Ablauf (liefert ohne
-#       Datumsfilter nur die aeltesten Zeilen); dort Wertpruefung und Abbruchbedingung korrigiert. Server-Prompt nennt "dix" nur bei Quelle SqueezeMetrics (ein
+#       dixEtfBasketCsvReason. OAuth-Ersatzweg (fetch_finra_dix, _finra_get_token) entfernt: lieferte
+#       ohne Datumsfilter nur die aeltesten Zeilen (Lauf 48773067240, Stand 2026-01-06). Server-Prompt nennt "dix" nur bei Quelle SqueezeMetrics (ein
 #       FINRA-Ersatzwert mit dixSource *_fallback erscheint dort nicht). CSV-Werte: nur endlich,
 #       nicht negativ, ShortVolume <= TotalVolume. FINRA-Funktionen nicht mehr "echter DIX".
 # v5.48.0 (06.10.2026): D26 Variante A-1 (Axel-Entscheidung 06.10.2026) — REIN DIAGNOSTISCH.
@@ -7876,21 +7876,6 @@ def calc_macro_zscores(mse_history: dict, pcr: dict = None, vix_term: dict = Non
     return result
 
 
-def _finra_get_token(client_id: str, client_secret: str) -> str:
-    """OAuth2 Client-Credentials-Flow für die FINRA API Platform.
-    Token ist laut FINRA-Doku ca. 12h gültig (expires_in in Sekunden).
-    Sollte pro Aggregator-Lauf einmal geholt werden (kein Caching zwischen
-    Läufen nötig — ein Run dauert Sekunden, nicht Stunden).
-    """
-    import base64 as b64
-    auth_str = b64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-    url = "https://ews.fip.finra.org/fip/rest/ews/oauth2/access_token?grant_type=client_credentials"
-    r = requests.post(url, headers={"Authorization": f"Basic {auth_str}"}, timeout=15)
-    r.raise_for_status()
-    data = r.json()
-    return data["access_token"]
-
-
 def resolve_company_name_to_ticker(name: str) -> dict:
     """Löst einen Firmennamen zu einem US-Ticker via Yahoo Finance Search auf.
     Serverseitig via requests — kein CORS-Proxy nötig (anders als im Frontend,
@@ -8079,153 +8064,10 @@ def build_sector_holdings(etf_ticker: str, xlsx_path: str, top_n: int = 15) -> d
     }
 
 
-def fetch_finra_dix() -> dict:
-    """DIX-Proxy (ETF-Korb) via FINRA Query API — regShoDaily-Dataset. Ersatzweg zu
-    fetch_finra_dix_csv(); gleiche Kennzahl: FINRA-Off-Exchange-Short-Volume-Quote
-    (Summe ShortVolume / Summe TotalVolume, volumengewichtet), kein SqueezeMetrics-DIX.
-
-    v5.49.0 (#114, REVIEW-03): NICHT MEHR IM ABLAUF (_assemble_finra_dix ruft sie nicht
-    auf). Ohne Datumsfilter liefert die API die aeltesten Zeilen zuerst (Lauf
-    48773067240: Stand 2026-01-06, erste 25.000 von 6.966.670 Zeilen); innerhalb von
-    8 Seiten kann sie keinen aktuellen Wert liefern. Wiederaufnahme erst mit
-    Datumsfilter in der Abfrage und Test gegen die echte API. Wertpruefung und
-    Abbruchbedingung sind trotzdem korrigiert (vollstaendiger Korb am neuesten Datum).
-
-    v3 (10.07.2026, nach zwei Testläufen): Echte Feldnamen jetzt bekannt
-    (securitiesInformationProcessorSymbolIdentifier, totalParQuantity,
-    shortParQuantity, tradeReportDate, reportingFacilityCode, marketCode).
-    Ein Symbol kann MEHRERE Zeilen haben (je Marktzentrum/TRF) — werden
-    aufsummiert. Kein Datum im ersten Batch (5000 Zeilen) gefunden für unsere
-    4 Ticker → Pagination über mehrere Seiten statt Filter-Payload-Raten
-    (FINRA's compareFilter-Syntax bleibt unklar, GET+Pagination ist dokumentiert
-    und robust).
-
-    Kennzahl: Short-Volumen relativ zum Gesamtvolumen ueber den ETF-Korb
-    (SPY/QQQ/IWM/DIA). (Bis v5.48.0 hiess es hier "nach SqueezeMetrics-Whitepaper";
-    die Berechnung entspricht dem SqueezeMetrics-DIX nicht.)
-
-    Benötigt Secrets: FINRA_CLIENT_ID, FINRA_CLIENT_SECRET
-    """
-    import os
-
-    client_id = os.environ.get("FINRA_CLIENT_ID", "")
-    client_secret = os.environ.get("FINRA_CLIENT_SECRET", "")
-
-    if not client_id or not client_secret:
-        log.warning("  FINRA DIX: FINRA_CLIENT_ID/SECRET nicht gesetzt — übersprungen")
-        return {"ok": False, "reason": "keine Zugangsdaten"}
-
-    TICKERS = {"SPY", "QQQ", "IWM", "DIA"}
-    SYM_FIELD = "securitiesInformationProcessorSymbolIdentifier"
-    SHORT_FIELD = "shortParQuantity"
-    TOTAL_FIELD = "totalParQuantity"
-    DATE_FIELD = "tradeReportDate"
-
-    try:
-        token = _finra_get_token(client_id, client_secret)
-    except Exception as e:
-        log.warning(f"  FINRA OAuth2-Token-Fehler: {e}")
-        return {"ok": False, "reason": f"Token-Fehler: {str(e)[:150]}"}
-
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    data_url = "https://api.finra.org/data/group/otcMarket/name/regShoDaily"
-
-    all_rows = []
-    MAX_PAGES = 8
-    PAGE_SIZE = 5000
-
-    try:
-        for page in range(MAX_PAGES):
-            r = requests.get(data_url, headers=headers,
-                             params={"limit": PAGE_SIZE, "offset": page * PAGE_SIZE},
-                             timeout=30)
-            if r.status_code != 200:
-                log.warning(f"  FINRA regShoDaily Seite {page}: HTTP {r.status_code} — {r.text[:150]}")
-                break
-            rows = r.json()
-            if not isinstance(rows, list) or not rows:
-                break
-            all_rows.extend(rows)
-            total_hdr = r.headers.get("Record-Total")
-            log.info(f"  FINRA Seite {page}: {len(rows)} Zeilen (Record-Total Header: {total_hdr})")
-            if len(rows) < PAGE_SIZE:
-                break  # letzte Seite erreicht
-            # v5.49.0 (REVIEW-03): erst abbrechen, wenn alle 4 Ticker am neuesten
-            # bisher gesehenen Datum vorliegen (vorher: irgendwo in den Zeilen).
-            _dmax = max((row.get(DATE_FIELD) for row in all_rows if row.get(DATE_FIELD)), default=None)
-            found_syms = {row.get(SYM_FIELD) for row in all_rows if row.get(DATE_FIELD) == _dmax}
-            if TICKERS.issubset(found_syms):
-                log.info(f"  FINRA: alle 4 Ticker am {_dmax} nach Seite {page} gefunden, breche Pagination ab")
-                break
-
-        if not all_rows:
-            return {"ok": False, "reason": "keine Zeilen über alle Seiten erhalten"}
-
-        # Neuestes Datum ermitteln (T+1-Meldeverzug — "heute" evtl. noch nicht da)
-        dates_seen = {row.get(DATE_FIELD) for row in all_rows if row.get(DATE_FIELD)}
-        latest_date = max(dates_seen) if dates_seen else None
-
-        # Pro Ticker über ALLE Marktzentren/TRFs summieren, nur neuestes Datum
-        total_short = 0.0
-        total_volume = 0.0
-        per_ticker = {}
-        matched_syms = set()
-
-        for row in all_rows:
-            sym = row.get(SYM_FIELD)
-            if sym not in TICKERS:
-                continue
-            if latest_date and row.get(DATE_FIELD) != latest_date:
-                continue
-            try:
-                short_v = float(row.get(SHORT_FIELD) or 0)
-                total_v = float(row.get(TOTAL_FIELD) or 0)
-            except (TypeError, ValueError):
-                return {"ok": False, "reason": f"Zahlenformat {sym} am {latest_date}"}
-            if not _finra_volumes_valid(short_v, total_v):   # v5.49.0 (REVIEW-03)
-                return {"ok": False, "reason": f"Wert ungueltig {sym} am {latest_date}: {short_v}/{total_v}"}
-            if total_v == 0:
-                continue
-            matched_syms.add(sym)
-            entry = per_ticker.setdefault(sym, {"short": 0.0, "total": 0.0})
-            entry["short"] += short_v
-            entry["total"] += total_v
-            total_short += short_v
-            total_volume += total_v
-
-        log.info(f"  FINRA DIX: {len(all_rows)} Zeilen total über {page+1} Seite(n), "
-                 f"neuestes Datum {latest_date}, {len(matched_syms)}/{len(TICKERS)} Ticker gefunden: {sorted(matched_syms)}")
-
-        # v5.49.0 (#114, REVIEW-01): nur ein vollstaendiger Korb ist ein "ETF-Korb"-Wert.
-        if set(matched_syms) != set(TICKERS) or total_volume == 0:
-            sample = all_rows[0] if all_rows else {}
-            return {"ok": False,
-                    "reason": f"Korb unvollstaendig {sorted(matched_syms)} (Datum {latest_date}, {len(all_rows)} Zeilen durchsucht)",
-                    "sample_keys": list(sample.keys()), "n_rows": len(all_rows)}
-
-        for sym, v in per_ticker.items():
-            v["pct"] = round(v["short"] / v["total"] * 100, 2) if v["total"] else None
-
-        dix_pct = round(total_short / total_volume * 100, 2)
-        log.info(f"  FINRA DIX-Proxy (OAuth): {dix_pct}% am {latest_date} "
-                 f"(Short {total_short:.0f} / Total {total_volume:.0f})")
-
-        return {
-            "ok": True,
-            "dix": dix_pct,
-            "date": latest_date,
-            "perTicker": per_ticker,
-            "basket": sorted(matched_syms),
-            "basketSize": len(matched_syms),
-            "methodology": "ETF-Korb-Proxy (SPY/QQQ/IWM/DIA), Summe über alle Marktzentren/TRFs",
-            "source": "finra_regshodaily",
-            "proxy": True,   # v5.49.0: Off-Exchange-Short-Volume-Quote, DIX-Proxy (REVIEW-01)
-        }
-
-    except Exception as e:
-        log.warning(f"  FINRA regShoDaily Fehler: {e}")
-        return {"ok": False, "reason": str(e)[:200]}
-
+# v5.49.0 (#114, REVIEW-04): fetch_finra_dix() (FINRA Query API, OAuth) und _finra_get_token()
+# entfernt. Der Weg lieferte ohne Datumsfilter nur die aeltesten Zeilen (Lauf 48773067240:
+# Stand 2026-01-06) und ist seit v5.49.0 nicht mehr im Ablauf. Wiederaufnahme nur neu, mit
+# Datumsfilter, vollstaendiger Pagination je Datum und Test gegen die echte API.
 
 
 def fetch_iv_percentile_data() -> dict:
@@ -8364,8 +8206,7 @@ DIX_US_HOLIDAYS_VALID_THROUGH = "2028-12-31"
 
 
 def _finra_volumes_valid(short_v, total_v):
-    """v5.49.0 (REVIEW-02/03): gueltig nur endlich, nicht negativ, ShortVolume <= TotalVolume.
-    Gilt fuer CSV- und OAuth-Pfad gleich."""
+    """v5.49.0 (REVIEW-02/03): gueltig nur endlich, nicht negativ, ShortVolume <= TotalVolume."""
     return (math.isfinite(short_v) and math.isfinite(total_v)
             and short_v >= 0 and total_v >= 0 and short_v <= total_v)
 
@@ -8508,9 +8349,8 @@ def _assemble_finra_dix(dix_gex, csv_fn, now_utc=None):
     """v5.49.0 (#114, REVIEW-02/03): DIX-Proxy (ETF-Korb) bestimmen und in dix_gex ablegen.
 
     Einzige Quelle: FINRA-Reg-SHO-Tagesdatei (csv_fn = fetch_finra_dix_csv). Der fruehere
-    OAuth-Ersatzweg (fetch_finra_dix) ist aus dem Ablauf genommen: Er liefert ohne
-    Datumsfilter die aeltesten Zeilen und konnte nie einen aktuellen Wert liefern
-    (Lauf 48773067240). Scheitert die CSV-Datei, ist der Wert n/v; der Grund steht in
+    OAuth-Ersatzweg ist entfernt (v5.49.0): Er lieferte ohne Datumsfilter die aeltesten
+    Zeilen und konnte nie einen aktuellen Wert liefern (Lauf 48773067240). Scheitert die CSV-Datei, ist der Wert n/v; der Grund steht in
     dixEtfBasketCsvReason und dixEtfBasketUnavailableReason.
     Ablauf: CSV -> _dix_etf_age_guard -> nur ein vollstaendiger, aktueller Korb landet in
     dixEtfBasket*. dix_gex["dix"] (SqueezeMetrics) wird nur befuellt, wenn es leer ist, und
