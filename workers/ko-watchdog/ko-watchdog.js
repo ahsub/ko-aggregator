@@ -14,8 +14,11 @@
  *          Workflow; erst danach darf ein Lauf die Daten des Tages liefern).
  *        - Vom Kandidaten wird rückwärts bis zum nächsten NYSE-Handelstag
  *          gegangen (Wochenende und US_HOLIDAYS ausgenommen).
- *   3. Frisch, wenn meta.generated >= R T21:30:00Z (Lauf nach Ende der
- *      Sitzung von R).
+ *   3. Frisch, wenn meta.generated >= R T21:30:00Z: Der Master wurde nach Ende
+ *      der Sitzung von R erzeugt. "Frisch" heißt hier nur, dass der Lauf
+ *      stattgefunden hat (Aufgabe des Watchdogs: ausgefallene Läufe nachholen).
+ *      Ob die enthaltenen Marktdaten tatsächlich vom Referenztag stammen, prüft
+ *      der Watchdog nicht (Datenqualität: D26/D27, uiq-tracker #107).
  *      meta.last_trading_day wird bewusst NICHT ausgewertet: Der Aggregator
  *      setzt es aus dem letzten SPY-Tagesbalken, fällt bei einem Abruffehler
  *      aber still auf das Kalenderdatum zurück (market_aggregator.py
@@ -110,12 +113,12 @@ async function runWatchdog(env, cron) {
     log.push(`Frisch: ${f.isFresh} (${f.reason})`);
 
     if (f.isFresh) {
-      log.push("Daten des Referenz-Handelstags vorhanden — kein Eingriff noetig.");
+      log.push("Master nach Sitzungsende des Referenztags erzeugt — kein Eingriff noetig (Marktdatenstand nicht geprueft, s. uiq-tracker #107).");
       console.log(log.join("\n"));
       return;
     }
 
-    log.push("Daten des Referenz-Handelstags fehlen — triggere workflow_dispatch.");
+    log.push("Kein Master nach Sitzungsende des Referenztags — triggere workflow_dispatch.");
     const dispatch = await dispatchGHA(env, `watchdog-trigger referenztag ${f.referenceDay}`);
     log.push(`Dispatch-Status: ${dispatch.status} — ${dispatch.message}`);
   } catch (err) {
