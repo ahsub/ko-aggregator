@@ -40,8 +40,9 @@ def load_from_kv(key: str = "master_market_data", timeout: int = 15) -> dict:
 
     Verfügbare Keys:
       - master_market_data        (660 Ticker, ~675 KB, 2×/Tag aktualisiert)
-      - daily_market_snapshot     (Morning Briefing, Morgen-Lauf)
-      - daily_market_snapshot_us  (Morning Briefing, NYSE-Lauf)
+      - daily_market_snapshot     (Morning Briefing: Kopie des juengsten kanonischen
+                                   Tagesstands, Feld briefingMeta; ab Aggregator v5.50.0)
+      - daily_market_snapshot_us  (seit v5.50.0 nicht mehr beschrieben — Altbestand)
       - options_watchlist         (Options-Kandidaten, ~50 KB)
     """
     url = f"{KV_BASE_URL}/{key}"
