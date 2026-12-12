@@ -76,14 +76,27 @@ def _no_network(*a, **k):
 
 
 _ORIG = (ma.requests.get, ma.requests.put, ma.requests.post)
+# Laufkennung der Umgebung (in GitHub Actions gesetzt) je Test entfernen und danach
+# wiederherstellen: die erwarteten Schluessel gelten fuer eine Umgebung ohne
+# GITHUB_RUN_ID; S3 setzt sie gezielt selbst (erster CI-Lauf PR #7, 12.12.2026).
+_RUN_ENV = ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")
+_saved_env = {}
 
 
 def _guard_install():
     ma.requests.get = ma.requests.put = ma.requests.post = _no_network
+    for k in _RUN_ENV:
+        _saved_env[k] = os.environ.pop(k, None)
 
 
 def _guard_restore():
     ma.requests.get, ma.requests.put, ma.requests.post = _ORIG
+    for k in _RUN_ENV:
+        v = _saved_env.pop(k, None)
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
 
 
 try:
