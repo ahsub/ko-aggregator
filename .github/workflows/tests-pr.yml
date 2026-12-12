@@ -1,0 +1,65 @@
+name: Tests (Pull Request)
+
+# Arbeitsmanifest Punkt CI (Entscheidung Axel 11.12.2026): Jeder Pull Request nach
+# main fuehrt die Testsuiten auf dem PR-Stand aus; Ergebnis und uebersprungene Tests
+# sind im PR sichtbar. Bewusst getrennt vom Produktions-Workflow market-aggregator.yml:
+#   - keine Secrets, keine Produktions-Schreibrechte (permissions: contents: read),
+#   - kein Einfluss auf den taeglichen Aggregator-Lauf.
+# fetch-depth 0: tests/test_briefing_schritt1.py und _schritt2.py vergleichen gegen
+# den Vorgaengerstand (git show e97f059). Archiv-Snapshots (uiq-archive, privat,
+# enthalten Tickernamen) stehen hier nicht zur Verfuegung: die betroffenen Tests
+# (T9/T10, S8) erscheinen als SKIP in der Ausgabe (-rs) und werden lokal mit
+# SNAPSHOT_DIR ausgefuehrt; das Protokoll gehoert in den Pruefauftrag.
+# Ein gruener Lauf heisst: Tests liefen tatsaechlich (Mindestanzahl, nur zugelassene
+# Skips; .github/scripts/check_pytest_report.py). Abhaengigkeiten ausser yfinance sind
+# nicht gepinnt (Reproduzierbarkeit, bei wiederkehrenden CI-Fehlern nachziehen).
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Actions auf Commit-SHA festgelegt (Lieferkette, REVIEW-01): checkout v4, setup-python v5, setup-node v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: '22'
+
+      - name: Abhaengigkeiten (wie market-aggregator.yml, yfinance gepinnt)
+        run: |
+          python -m pip install --upgrade pip
+          pip install "yfinance==1.5.2" requests numpy pandas openpyxl scipy pytest pyyaml
+
+      - name: Python-Tests (alle Dateien unter tests/, Skips mit Grund)
+        run: python -m pytest tests/ -rs --tb=short --junitxml=report.xml
+
+      - name: Pruefumfang (Mindestanzahl ausgefuehrt, nur zugelassene Skips)
+        if: always()
+        run: python .github/scripts/check_pytest_report.py report.xml
+
+      - name: JavaScript-Tests (Worker, Watchdog)
+        run: |
+          set -e
+          for f in tests/test_worker_*.mjs workers/ko-watchdog/test-watchdog-teil2.mjs; do
+            echo "== node $f"
+            node "$f"
+          done
