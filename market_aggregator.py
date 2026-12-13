@@ -1290,6 +1290,7 @@ Umgebungsvariablen (GitHub Secrets):
 """
 
 import os
+import re
 import json
 import time
 import math
@@ -1306,7 +1307,15 @@ from pathlib import Path
 # ⚠️ Erneut gedriftet: v5.31.0–v5.36.0 (07./08.08.2026) wurden committet,
 # ohne diese Konstante mitzuziehen. Verlaessliche Codestand-Zuordnung im
 # Track Record laeuft seit 12.08.2026 ueber aggSha (GITHUB_SHA) in tr_layer.py.
-AGGREGATOR_VERSION = "5.49.0"
+AGGREGATOR_VERSION = "5.50.0"
+# v5.50.0 (11.12.2026): Morning Briefing Schritt 2 (uiq-tracker #112, Entscheidung Axel 11.12.2026,
+# Variante A). Kanonischer Tagesstand daily_market_snapshot:<R> (write-once, erster vollstaendiger
+# und validierter Lauf nach Handelsschluss von R; Validierung inkl. D26/D27-Diagnose); nicht zulaessige
+# -> :rejected:<R>:<Lauf>; spaetere -> :late:<R>:<Lauf>; Lese-Schluessel daily_market_snapshot =
+# Kopie des juengsten kanonischen Stands, nur vorwaerts.
+# R und Handelsschluss wie ko-watchdog.js (21:30 UTC, NYSE_HOLIDAYS). daily_market_snapshot_us
+# wird nicht mehr geschrieben. DIX_US_HOLIDAYS* heisst jetzt NYSE_HOLIDAYS* (gemeinsame Liste).
+# Keine Aenderung an Daten, Scores, Gates, Regime oder tr:snap.
 # v5.49.0 (11.12.2026): Morning-Briefing Schritt 1 (uiq-tracker #109, #114, #88; Muse-Zwischenbilanz
 # B5/B8/B12 + DIX). Nur Prompt-Text und DIX-ETF-Korb-Anzeige — KEINE Aenderung an MCM-Faktorwerten,
 # Signalen, Strategie-Gates, Scores, Regime oder tr:snap-Inhalt (in tr:snap aendern sich nur
@@ -1719,21 +1728,32 @@ logging.basicConfig(
 )
 log = logging.getLogger("aggregator")
 
+# v5.50.0 (#107, minimal): Herkunft des letzten Rueckgabewerts von get_last_trading_day():
+# "spy" = Datum der letzten SPY-Tageskerze, "fallback_today" = Kalenderdatum nach Abruffehler.
+# Landet als meta.last_trading_day_source im Master; das Morning Briefing verlangt "spy".
+_LAST_TRADING_DAY_SOURCE = None
+
+
 def get_last_trading_day():
     """
     Bestimmt den letzten echten US-Handelstag.
     Berücksichtigt Wochenenden und US-Feiertage via yfinance SPY-Daten.
+    Rueckgabewert unveraendert; Herkunft in _LAST_TRADING_DAY_SOURCE (v5.50.0, #107).
     """
+    global _LAST_TRADING_DAY_SOURCE
     try:
         spy = yf.download("SPY", period="5d", interval="1d",
                           auto_adjust=True, progress=False, threads=False)  # Fix: 10d→5d, socket timeout greift
         if spy is not None and len(spy) > 0:
             last_date = spy.index[-1].date()
             log.info(f"  Letzter Handelstag (via SPY): {last_date}")
+            _LAST_TRADING_DAY_SOURCE = "spy"
             return last_date
     except Exception as e:
         log.warning(f"  get_last_trading_day Fehler: {e}")
     from datetime import date
+    _LAST_TRADING_DAY_SOURCE = "fallback_today"
+    log.warning("  get_last_trading_day: Rueckfall auf Kalenderdatum (last_trading_day_source=fallback_today)")
     return date.today()
 
 def validate_data_freshness(results):
@@ -8190,9 +8210,9 @@ DIX_ETF_BASKET = ["SPY", "QQQ", "IWM", "DIA"]
 # Handelstage liegen. 1 = eine verpasste Sitzung wird toleriert (FINRA stellt die
 # Datei bis 18:00 ET bereit; ein Lauf am Abend des Handelstags sieht ggf. nur die
 # Vortagesdatei). Feiertagsliste identisch mit workers/ko-watchdog/ko-watchdog.js
-# (Quelle nyse.com); nach DIX_US_HOLIDAYS_VALID_THROUGH zaehlt jeder Werktag.
+# (Quelle nyse.com); nach NYSE_HOLIDAYS_VALID_THROUGH zaehlt jeder Werktag.
 DIX_ETF_MAX_MISSED_SESSIONS = 1
-DIX_US_HOLIDAYS = frozenset([
+NYSE_HOLIDAYS = frozenset([
     "2025-01-01", "2025-01-20", "2025-02-17", "2025-04-18", "2025-05-26",
     "2025-06-19", "2025-07-04", "2025-09-01", "2025-11-27", "2025-12-25",
     "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
@@ -8202,7 +8222,7 @@ DIX_US_HOLIDAYS = frozenset([
     "2028-01-17", "2028-02-21", "2028-04-14", "2028-05-29", "2028-06-19",
     "2028-07-04", "2028-09-04", "2028-11-23", "2028-12-25",
 ])
-DIX_US_HOLIDAYS_VALID_THROUGH = "2028-12-31"
+NYSE_HOLIDAYS_VALID_THROUGH = "2028-12-31"
 
 
 def _finra_volumes_valid(short_v, total_v):
@@ -8301,7 +8321,7 @@ def _nyse_sessions_between(day_from, day_to):
     n, d = 0, day_from + _td(days=1)
     while d < day_to:
         iso = d.isoformat()
-        if d.weekday() < 5 and (iso > DIX_US_HOLIDAYS_VALID_THROUGH or iso not in DIX_US_HOLIDAYS):
+        if d.weekday() < 5 and (iso > NYSE_HOLIDAYS_VALID_THROUGH or iso not in NYSE_HOLIDAYS):
             n += 1
         d += _td(days=1)
     return n
@@ -8319,8 +8339,8 @@ def _dix_etf_staleness(date_str, now_utc=None):
     now = (now_utc or _dt.now(_tz.utc)).date()
     if day > now:
         return None, f"Datum in der Zukunft ({date_str})"
-    if now.isoformat() > DIX_US_HOLIDAYS_VALID_THROUGH:
-        log.warning(f"  DIX_US_HOLIDAYS nur bis {DIX_US_HOLIDAYS_VALID_THROUGH} gepflegt — "
+    if now.isoformat() > NYSE_HOLIDAYS_VALID_THROUGH:
+        log.warning(f"  NYSE_HOLIDAYS nur bis {NYSE_HOLIDAYS_VALID_THROUGH} gepflegt — "
                     f"Feiertage danach zaehlen als Handelstage")
     missed = _nyse_sessions_between(day, now)
     if missed > DIX_ETF_MAX_MISSED_SESSIONS:
@@ -9360,6 +9380,261 @@ def push_to_cloudflare_kv(data, key="master_market_data", retries=1):
         if attempt <= retries:
             time.sleep(2)
     return False
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# v5.50.0 (#112): KANONISCHES MORNING BRIEFING JE HANDELSTAG
+# Regeln (Entscheidung Axel 11.12.2026, Variante A):
+#   1. Den kanonischen Tagesstand daily_market_snapshot:<R> schreibt nur der erste
+#      vollstaendige und validierte Lauf nach Handelsschluss des Handelstags R.
+#      Danach ist er unveraenderlich (write-once).
+#   2. Jeder spaetere Lauf fuer denselben R schreibt nur daily_market_snapshot:late:<R>:<Lauf>
+#      (<Lauf> = meta.generated ohne Trennzeichen, dazu GITHUB_RUN_ID).
+#   3. Ein unvollstaendiger/fehlerhafter Lauf belegt den kanonischen Stand nicht; er
+#      schreibt daily_market_snapshot:rejected:<R>:<Lauf> mit Grund.
+#   4. Ein spaeterer Lauf ueberschreibt den kanonischen Stand nie, auch mit besseren Daten.
+#   5. R und "nach Handelsschluss" nach exakt derselben Regel wie workers/ko-watchdog/
+#      ko-watchdog.js (referenceTradingDay, SESSION_CUTOFF_HHMM "21:30", US_HOLIDAYS).
+# Der Lese-Schluessel daily_market_snapshot (Client, ko-sync /public/daily_market_snapshot,
+# snapshot_reader.py) ist eine Kopie des juengsten kanonischen Stands; er bewegt sich nur
+# vorwaerts (nie auf einen aelteren Referenztag).
+# Restrisiko: Workers KV kennt kein atomares "anlegen, falls nicht vorhanden". Absicherung:
+# Workflow-concurrency (keine parallelen Laeufe), zweite Pruefung ueber den Lese-Schluessel,
+# Abstand zwischen zwei Schreibzeitpunkten >= Laufdauer bis zum Briefing (~8 min).
+# daily_market_snapshot_us wird nicht mehr geschrieben (Client-Funktion seit v510 entfernt).
+# ══════════════════════════════════════════════════════════════════════════
+
+NYSE_SESSION_CUTOFF_UTC = "21:30"   # = SESSION_CUTOFF_HHMM in ko-watchdog.js
+BRIEFING_KEY = "daily_market_snapshot"
+
+
+def _nyse_is_trading_day(d):
+    """d: datetime.date. Wie isTradingDayUTC() in ko-watchdog.js."""
+    return d.weekday() < 5 and d.isoformat() not in NYSE_HOLIDAYS
+
+
+def _reference_trading_day(now_utc):
+    """Letzter NYSE-Handelstag, dessen Sitzung zum Zeitpunkt now_utc (aware, UTC) beendet
+    ist. Zeilengleich mit referenceTradingDay() in ko-watchdog.js: vor 21:30 UTC gilt der
+    Vortag als Kandidat, dann rueckwaerts (max. 14 Schritte) bis zum Handelstag."""
+    from datetime import timedelta as _td, timezone as _tz
+    now_utc = now_utc.astimezone(_tz.utc)
+    d = now_utc.date()
+    if now_utc.strftime("%H:%M") < NYSE_SESSION_CUTOFF_UTC:
+        d -= _td(days=1)
+    for _ in range(14):
+        if _nyse_is_trading_day(d):
+            break
+        d -= _td(days=1)
+    return d.isoformat()
+
+
+def _parse_iso_utc(s):
+    """'YYYY-MM-DDTHH:MM:SSZ' -> aware datetime; sonst None. Gleiches Format wie isIsoUtc() in
+    ko-watchdog.js (ohne Sekundenbruchteile; REVIEW-01 3.3)."""
+    from datetime import datetime as _dt, timezone as _tz
+    if not isinstance(s, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", s):
+        return None
+    try:
+        return _dt.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_tz.utc)
+    except ValueError:
+        return None
+
+
+def _briefing_validation(snap_result, master, ref_day):
+    """Gruende, warum ein Lauf den kanonischen Stand NICHT belegen darf (leer = zulaessig).
+    Vollstaendig und validiert heisst (REVIEW-01 Punkt 4):
+      - Briefing erzeugt (ok) und Text nicht leer;
+      - meta.generated im Watchdog-Format und >= R T21:30Z;
+      - meta.last_trading_day == R und meta.last_trading_day_source == "spy" (Rueckfall auf
+        date.today() wird abgewiesen, #107);
+      - SPY-Datensatz in master.tickers: _lastCloseDate == R und _lastRowIncomplete False
+        (dieselbe Kurszeile, die D26 bewertet; REVIEW-03);
+      - D26/D27-Diagnose vorhanden und unauffaellig: data_integrity.schema gesetzt,
+        lastRowIncomplete.spy ist ausdruecklich False (None = Diagnose fehlt), flags leer
+        (weder LAST_ROW_INCOMPLETE noch LABEL_AHEAD_OF_TICKER_DATA)."""
+    meta = (master or {}).get("meta") or {}
+    snap_result = snap_result or {}
+    reasons = []
+    if not snap_result.get("ok"):
+        reasons.append(f"Briefing nicht erzeugt ({snap_result.get('reason')})")
+    elif not str(snap_result.get("briefing") or "").strip():
+        reasons.append("Briefing-Text leer")
+    gen = _parse_iso_utc(meta.get("generated"))
+    if gen is None:
+        reasons.append(f"meta.generated unlesbar ({meta.get('generated')!r})")
+    elif gen.strftime("%Y-%m-%dT%H:%M:%SZ") < f"{ref_day}T{NYSE_SESSION_CUTOFF_UTC}:00Z":
+        reasons.append(f"Lauf vor Handelsschluss von {ref_day}")
+    if str(meta.get("last_trading_day") or "") != ref_day:
+        reasons.append(f"letzter Handelstag der Kursdaten {meta.get('last_trading_day')} statt {ref_day}")
+    # REVIEW-03: R muss das Datum genau der SPY-Kurszeile sein, die die D26-Diagnose geprueft
+    # hat — SPY-Datensatz aus master["tickers"] (process_ticker, gleiche hist_df wie
+    # _lastRowIncomplete): _lastCloseDate == R und _lastRowIncomplete ausdruecklich False.
+    spy_rec = next((t for t in ((master or {}).get("tickers") or [])
+                    if isinstance(t, dict) and t.get("sym") == "SPY"), None)
+    if spy_rec is None:
+        reasons.append("SPY-Datensatz fehlt in master.tickers")
+    else:
+        if spy_rec.get("_lastCloseDate") != ref_day:
+            reasons.append(f"SPY-Kurszeile vom {spy_rec.get('_lastCloseDate')} statt {ref_day}")
+        if spy_rec.get("_lastRowIncomplete") is not False:
+            reasons.append(f"SPY _lastRowIncomplete {spy_rec.get('_lastRowIncomplete')!r} statt False")
+    if meta.get("last_trading_day_source") != "spy":
+        # REVIEW-02: ohne Herkunft "spy" ist last_trading_day == R kein Frische-Nachweis
+        # (Rueckfall auf date.today(), #107).
+        reasons.append(f"Herkunft last_trading_day {meta.get('last_trading_day_source')!r} statt 'spy'")
+    di = meta.get("data_integrity")
+    if not isinstance(di, dict) or not di.get("schema"):
+        reasons.append("Datenintegritaets-Diagnose fehlt")
+    else:
+        spy = (di.get("lastRowIncomplete") or {}).get("spy")
+        if spy is not False:
+            reasons.append("letzte SPY-Tageszeile unvollstaendig (D26)" if spy is True
+                           else "SPY-Diagnose fehlt (D26 nicht pruefbar)")
+        flags = list(di.get("flags") or [])
+        if flags:
+            reasons.append(f"Datenintegritaet: {', '.join(flags)}")
+    return reasons
+
+
+def _kv_read(key):
+    """('ok', daten) | ('missing', None) | ('error', grund). Unterscheidet 404 von Fehlern,
+    damit ein Lesefehler nie als 'noch nicht vorhanden' gilt (Write-once-Schutz)."""
+    account_id = os.environ.get("CF_ACCOUNT_ID")
+    api_token = os.environ.get("CF_API_TOKEN")
+    ns_id = os.environ.get("CF_KV_NS_ID")
+    if not all([account_id, api_token, ns_id]):
+        return ("error", "CF-Credentials fehlen")
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/storage/kv/namespaces/{ns_id}/values/{key}"
+    try:
+        r = requests.get(url, headers={"Authorization": f"Bearer {api_token}"}, timeout=20)
+    except Exception as e:
+        return ("error", str(e)[:120])
+    if r.status_code == 404:
+        return ("missing", None)
+    if r.status_code != 200:
+        return ("error", f"HTTP {r.status_code}")
+    try:
+        return ("ok", r.json())
+    except Exception as e:
+        return ("error", f"kein JSON: {str(e)[:80]}")
+
+
+def _briefing_day_of(content):
+    """Referenztag eines gespeicherten Briefings: briefingMeta.referenceDay; bei Altbestand
+    (ohne briefingMeta) aus dessen Feld 'generated' nach derselben Regel; sonst None."""
+    if not isinstance(content, dict):
+        return None
+    bm = content.get("briefingMeta") or {}
+    if bm.get("referenceDay"):
+        return bm["referenceDay"]
+    gen = _parse_iso_utc(content.get("generated"))
+    return _reference_trading_day(gen) if gen else None
+
+
+def _run_suffix(run_ts):
+    """Eindeutige Laufkennung fuer late/rejected-Schluessel: generated ohne Trennzeichen,
+    dazu die GitHub-Run-ID, falls vorhanden (REVIEW-01 Punkt 2.2)."""
+    base = re.sub(r"[^0-9TZ]", "", str(run_ts or "")) or "ohne-zeit"
+    rid = os.environ.get("GITHUB_RUN_ID")
+    att = os.environ.get("GITHUB_RUN_ATTEMPT")
+    if rid:
+        base = f"{base}-{rid}"
+        if att:
+            base = f"{base}-{att}"   # REVIEW-02: Wiederholung desselben Laufs
+    return base
+
+
+def publish_daily_snapshot(snap_result, master, kv_read=None, kv_write=None, now_utc=None):
+    """v5.50.0 (#112): Morning Briefing nach den Regeln oben ablegen. Gibt Status zurueck.
+    kv_read/kv_write/now_utc nur fuer Tests; Standard: _kv_read, push_to_cloudflare_kv.
+    R wird aus meta.generated bestimmt (Zeitpunkt der Datenerzeugung), ersatzweise aus now_utc.
+
+    Lese-Schluessel daily_market_snapshot: wird nur geschrieben, wenn sein bisheriger
+    Referenztag fehlt, unlesbar oder aelter als R ist — nie mit einem aelteren Tag
+    (REVIEW-01 Punkt 2.1) — und immer mit dem kanonischen Inhalt von R."""
+    from datetime import datetime as _dt, timezone as _tz
+    kv_read = kv_read or _kv_read
+    kv_write = kv_write or (lambda data, key: push_to_cloudflare_kv(data, key=key))
+    meta = (master or {}).get("meta") or {}
+    gen = _parse_iso_utc(meta.get("generated"))
+    ref_day = _reference_trading_day(gen or (now_utc or _dt.now(_tz.utc)))
+    if ref_day > NYSE_HOLIDAYS_VALID_THROUGH:
+        log.warning(f"   [SNAPSHOT] NYSE_HOLIDAYS nur bis {NYSE_HOLIDAYS_VALID_THROUGH} gepflegt — "
+                    f"Feiertage danach gelten als Handelstage")
+    canon_key = f"{BRIEFING_KEY}:{ref_day}"
+    run_ts = meta.get("generated")
+    suffix = _run_suffix(run_ts)
+
+    def _tagged(role, reasons=None):
+        out = dict(snap_result or {})
+        out["briefingMeta"] = {"referenceDay": ref_day, "role": role, "canonicalKey": canon_key,
+                               "runGenerated": run_ts, "reasons": reasons or []}
+        return out
+
+    def _side(role, reasons):
+        key = f"{BRIEFING_KEY}:{role}:{ref_day}:{suffix}"
+        ok = bool(kv_write(_tagged(role, reasons), key))
+        lvl = log.warning if (role == "rejected" or not ok) else log.info
+        lvl(f"   [SNAPSHOT] {role} -> {key}{'' if ok else ' (SCHREIBFEHLER)'}"
+            + (f" ({'; '.join(reasons)})" if reasons else ""))
+        return {"role": role, "referenceDay": ref_day, "key": key, "written": ok, "reasons": reasons}
+
+    def _update_reader(content):
+        """Lese-Schluessel nur vorwaerts bewegen. Rueckgabe: True/False/'unchanged'/'read_error'."""
+        r_state, reader = kv_read(BRIEFING_KEY)
+        if r_state == "error":
+            return "read_error"
+        cur = _briefing_day_of(reader) if r_state == "ok" else None
+        is_canonical = ((reader or {}).get("briefingMeta") or {}).get("role") == "canonical" \
+            if r_state == "ok" else False
+        # REVIEW-02: Altbestand ohne kanonische briefingMeta am selben Tag wird ersetzt.
+        if cur is not None and (cur > ref_day or (cur == ref_day and is_canonical)):
+            return "unchanged"
+        return bool(kv_write(content, BRIEFING_KEY))
+
+    reasons = _briefing_validation(snap_result, master, ref_day)
+    if reasons:
+        return _side("rejected", reasons)
+
+    # REVIEW-02: Laeufe sind durch concurrency zeitlich geordnet, R steigt monoton. Traegt der
+    # Lese-Schluessel bereits einen NEUEREN kanonischen Tag, ist dieser Lauf aelter als der
+    # veroeffentlichte Stand -> kein kanonischer Schreibvorgang (auch nicht bei 404 fuer R).
+    r0_state, r0 = kv_read(BRIEFING_KEY)
+    if r0_state == "ok":
+        r0_day = _briefing_day_of(r0)
+        r0_canon = ((r0 or {}).get("briefingMeta") or {}).get("role") == "canonical"
+        if r0_day is not None and r0_canon and r0_day > ref_day:
+            return _side("rejected", [f"Referenztag {ref_day} aelter als veroeffentlichter Stand {r0_day}"])
+
+    state, existing = kv_read(canon_key)
+    if state == "error":
+        return _side("rejected", [f"KV-Pruefung {canon_key} fehlgeschlagen: {existing}"])
+
+    if state == "ok":
+        status = _side("late", [])
+        status["canonicalGenerated"] = ((existing or {}).get("briefingMeta") or {}).get("runGenerated")
+        status["reader"] = _update_reader(existing)   # Reparatur nur mit kanonischem Inhalt
+        return status
+
+    # Zweite, unabhaengige Pruefung gegen veraltete Negativ-Lesesicht (KV ist eventual-
+    # consistent): Traegt der Lese-Schluessel bereits den Stand von R, gilt R als belegt.
+    r_state, reader = kv_read(BRIEFING_KEY)
+    if r_state == "ok" and _briefing_day_of(reader) == ref_day and \
+            ((reader or {}).get("briefingMeta") or {}).get("role") == "canonical":
+        status = _side("late", [])
+        status["canonicalGenerated"] = ((reader or {}).get("briefingMeta") or {}).get("runGenerated")
+        status["note"] = f"{canon_key} nicht lesbar (404), Lese-Schluessel traegt R bereits"
+        return status
+
+    canonical = _tagged("canonical")
+    if not kv_write(canonical, canon_key):
+        log.warning(f"   [SNAPSHOT] Schreiben {canon_key} fehlgeschlagen — Lese-Schluessel unveraendert")
+        return {"role": "write_failed", "referenceDay": ref_day, "key": canon_key, "written": False}
+    reader_state = _update_reader(canonical)
+    log.info(f"   [SNAPSHOT] kanonisch: {canon_key} (Lese-Schluessel: {reader_state})")
+    return {"role": "canonical", "referenceDay": ref_day, "key": canon_key, "written": True,
+            "reader": reader_state}
 
 
 # -- DAILY MARKET SNAPSHOT (v1.0, 13.07.2026) ----------------------------------
@@ -11478,6 +11753,7 @@ def main():
             "errors":       len(errors),
             "tickers_ok":   len(results),
             "last_trading_day": str(get_last_trading_day()),
+            "last_trading_day_source": _LAST_TRADING_DAY_SOURCE,   # v5.50.0 (#107): nach obigem Aufruf
             "data_integrity":   data_integrity,   # v5.48.0: D26-Diagnose, rein beobachtend
         },
         "market": {
@@ -12039,23 +12315,17 @@ def main():
     # 9. Daily Market Snapshot - serverseitiges Briefing fuer Beta-Tester
     log.info(f"\n[SNAPSHOT] Daily Market Snapshot generieren...")
     try:
-        import datetime as _dt
         # MCM-Parität (v5.13.0): hist_data für build_server_market_context() verfügbar machen.
         # Analog zum regimeUsed-Patch: wird in master injiziert, damit generate_daily_snapshot()
         # keine Signatur-Änderung braucht. Schlüssel mit "_" Prefix = interne Nutzung, nicht im KV.
         master["_hist_data"] = hist_data
         _snap_result = generate_daily_snapshot(master)
-        # Lauf-Zeitpunkt bestimmen: vor 12:00 UTC = Morgen-Lauf, danach = NYSE-Lauf
-        _lauf_hour = _dt.datetime.utcnow().hour
-        _snap_key = "daily_market_snapshot" if _lauf_hour < 12 else "daily_market_snapshot_us"
-        push_to_cloudflare_kv(_snap_result, key=_snap_key)
-        # Morgen-Lauf: immer auch daily_market_snapshot schreiben (Basis-Key)
-        if _lauf_hour >= 12:
-            push_to_cloudflare_kv(_snap_result, key="daily_market_snapshot")
+        # v5.50.0 (#112): kanonischer Tagesstand statt Stunden-Regel (bisher: vor 12 UTC
+        # daily_market_snapshot, danach daily_market_snapshot_us UND daily_market_snapshot —
+        # jeder Lauf ueberschrieb die Briefing-Grundlage). Regeln: publish_daily_snapshot().
+        _pub = publish_daily_snapshot(_snap_result, master)
         _snap_ok = _snap_result.get("ok")
-        _snap_status = "OK" if _snap_ok else _snap_result.get("reason", "?")
-        log.info(f"   [SNAPSHOT] {_snap_status} - {_snap_key} aktualisiert (Lauf-Stunde UTC: {_lauf_hour})")
-        master["dailySnapshot"] = {"ok": _snap_ok, "reason": _snap_result.get("reason"), "key": _snap_key}
+        master["dailySnapshot"] = {"ok": _snap_ok, "reason": _snap_result.get("reason"), **_pub}
     except Exception as _se:
         log.warning(f"  [SNAPSHOT] fehlerisoliert uebersprungen: {_se}")
         master["dailySnapshot"] = {"ok": False, "reason": f"exception: {_se}"}

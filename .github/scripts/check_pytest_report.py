@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 MIN_EXECUTED = 100
 REQUIRED_FILES = (  # feste Soll-Liste (REVIEW-04); neue Pflicht-Testdateien hier eintragen
     "test_briefing_schritt1.py",
+    "test_briefing_schritt2.py",
     "test_cot_data_quality.py",
     "test_data_integrity.py",
     "test_dce_layer.py",
