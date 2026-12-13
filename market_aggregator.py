@@ -10421,9 +10421,14 @@ def build_tearsheet_block(master):
 
 
 def _tearsheet_block_safe(master):
-    """Fehlerisolierung (Konzept 04 §2): ein Fehler im Block-Bau gefaehrdet den Snapshot nie."""
+    """Fehlerisolierung (Konzept 04 §2): ein Fehler im Block-Bau gefaehrdet den Snapshot nie.
+    Die Transportprobe (gleiche Serialisierung wie push_to_cloudflare_kv, zusaetzlich ohne
+    NaN/Infinity) laeuft hier mit: ein Wert, der nicht als JSON geschrieben werden kann, fuehrt
+    zu {"_error": ...} statt zu einem Fehler beim KV-Schreiben des ganzen Snapshots (REVIEW-04)."""
     try:
-        return build_tearsheet_block(master)
+        block = build_tearsheet_block(master)
+        json.dumps(_json_safe(block), ensure_ascii=False, allow_nan=False)
+        return block
     except Exception as e:  # bewusst breit: der Snapshot hat Vorrang
         log.warning(f"  [SNAPSHOT] Tearsheet-Block fehlgeschlagen: {e}")
         return {"version": TEARSHEET_BLOCK_VERSION, "_error": f"{type(e).__name__}: {e}"}

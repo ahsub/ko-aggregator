@@ -18,6 +18,13 @@ marketContext und Prompt unveraendert; ein Fehler im Block-Bau gefaehrdet den Sn
   U5 ok=False (kein API-Schluessel): kein tearsheet-Block, Verhalten wie bisher.
   U6 Transport: nicht endliche Zahlen im Block werden von _json_safe zu None; das Ergebnis ist
      gueltiges JSON (allow_nan=False).
+  U8 Ende-zu-Ende bis zur KV-Schreibstelle (REVIEW-04 Befund 1): Snapshot erzeugen, mit
+     publish_daily_snapshot veroeffentlichen; geschrieben wird ueber das echte
+     push_to_cloudflare_kv (nur requests.put gemockt, Zugangsdaten Dummy). In allen drei Rollen
+     (canonical, late, rejected) traegt der geschriebene KV-Wert den Block unveraendert;
+     ein NaN im Master kommt als null an; der Lese-Schluessel folgt dem kanonischen Stand.
+  U9 Transportgrenze (REVIEW-04 Befund 2): ein nicht serialisierbarer Wert im Master fuehrt zu
+     tearsheet._error; der Snapshot wird trotzdem vollstaendig geschrieben.
   U7 Aktive Kopie: der Block haengt an der zweiten (wirksamen) Definition von
      generate_daily_snapshot, die erste (tote) Kopie bleibt unberuehrt (#89).
 
@@ -257,6 +264,91 @@ def test_u6_transport_non_finite():
     safe = ma._json_safe(ma.build_tearsheet_block(m))
     assert safe["iosMarket"]["iosMarketScore"] is None and safe["vixTerm"]["vix"] is None
     json.dumps(safe, allow_nan=False)  # wirft bei NaN/Infinity
+
+
+# ── U8/U9: Veroeffentlichung ueber das echte push_to_cloudflare_kv ─────────────
+def _pub_master(gen, ltd="2026-12-11", flags=()):
+    m = _master()
+    m["meta"].update({"generated": gen, "last_trading_day": ltd, "last_trading_day_source": "spy",
+                      "data_integrity": {"schema": "data_integrity/1", "flags": list(flags),
+                                         "lastRowIncomplete": {"spy": False}}})
+    m["tickers"] = [{"sym": "SPY", "_lastCloseDate": ltd, "_lastRowIncomplete": False}]
+    return m
+
+
+class _PutKV:
+    """Faengt requests.put von push_to_cloudflare_kv ab; liest aus demselben Speicher."""
+    def __init__(self):
+        self.d = {}
+
+    def put(self, url, headers=None, data=None, timeout=None):
+        key = url.rsplit("/values/", 1)[1]
+        self.d[key] = data.decode("utf-8")
+
+        class _R:
+            status_code = 200
+            text = "{}"
+        return _R()
+
+    def read(self, key):
+        return ("ok", json.loads(self.d[key])) if key in self.d else ("missing", None)
+
+
+def _publish_e2e(kv, master):
+    res, _ = _call(ma, master)
+    old_put = ma.requests.put
+    env = {k: os.environ.get(k) for k in ("CF_ACCOUNT_ID", "CF_API_TOKEN", "CF_KV_NS_ID")}
+    ma.requests.put = kv.put
+    os.environ.update({"CF_ACCOUNT_ID": "x", "CF_API_TOKEN": "dummy", "CF_KV_NS_ID": "y"})
+    try:
+        pub = ma.publish_daily_snapshot(res, master, kv_read=kv.read)  # Schreiben: Standardweg
+    finally:
+        ma.requests.put = old_put
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return res, pub
+
+
+def test_u8_end_to_end_publish():
+    kv = _PutKV()
+    m1 = _pub_master("2026-12-11T22:05:00Z")
+    m1["market"]["iosMarket"]["iosMarketScore"] = float("nan")
+    res, pub = _publish_e2e(kv, m1)
+    assert pub["role"] == "canonical" and pub["written"]
+    expect = json.loads(json.dumps(ma._json_safe(ma.build_tearsheet_block(m1))))
+    canon = json.loads(kv.d["daily_market_snapshot:2026-12-11"])
+    assert canon["tearsheet"] == expect and canon["tearsheet"]["iosMarket"]["iosMarketScore"] is None
+    assert canon["briefingMeta"]["role"] == "canonical"
+    assert json.loads(kv.d["daily_market_snapshot"])["tearsheet"] == expect   # Lese-Schluessel
+    # spaeterer Lauf -> late, mit eigenem Block
+    m2 = _pub_master("2026-12-12T11:46:00Z")
+    m2["market"]["vixTerm"]["vix"] = 30.0
+    _, pub2 = _publish_e2e(kv, m2)
+    assert pub2["role"] == "late"
+    late = json.loads(kv.d[pub2["key"]])
+    assert late["tearsheet"]["vixTerm"]["vix"] == 30.0
+    assert json.loads(kv.d["daily_market_snapshot:2026-12-11"]) == canon      # kanonisch unveraendert
+    # unzulaessiger Lauf (Integritaets-Flag) -> rejected, Block ebenfalls mitgefuehrt
+    m3 = _pub_master("2026-12-12T12:00:00Z", flags=("spy_stale",))
+    _, pub3 = _publish_e2e(kv, m3)
+    assert pub3["role"] == "rejected"
+    rej = json.loads(kv.d[pub3["key"]])
+    assert rej["tearsheet"]["version"] == 1 and "_error" not in rej["tearsheet"]
+
+
+def test_u9_transport_boundary():
+    kv = _PutKV()
+    m = _pub_master("2026-12-11T22:05:00Z")
+    m["market"]["pcr"]["signal"] = object()          # nicht als JSON darstellbar
+    res, pub = _publish_e2e(kv, m)
+    assert res["ok"] is True and "_error" in res["tearsheet"]
+    assert pub["role"] == "canonical" and pub["written"]
+    canon = json.loads(kv.d["daily_market_snapshot:2026-12-11"])
+    assert canon["briefing"] == "TEST" and "_error" in canon["tearsheet"]
+    assert isinstance(canon["strategyGates"], dict)
 
 
 # ── U7 ───────────────────────────────────────────────────────────────────────
