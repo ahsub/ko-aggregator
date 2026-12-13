@@ -433,7 +433,8 @@ def test_s5_main_wiring():
     code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
     assert 'key="daily_market_snapshot_us"' not in code and "_lauf_hour" not in code
     assert re.findall(r'push_to_cloudflare_kv\([^)]*daily_market_snapshot', code) == []
-    assert ma.AGGREGATOR_VERSION == "5.50.0"
+    # mindestens v5.50.0 (spaetere Versionen behalten die Verdrahtung; v5.51.0 Schritt 3-S)
+    assert tuple(int(x) for x in ma.AGGREGATOR_VERSION.split(".")) >= (5, 50, 0)
     assert '"last_trading_day_source": _LAST_TRADING_DAY_SOURCE' in src
 
 
