@@ -1307,7 +1307,12 @@ from pathlib import Path
 # ⚠️ Erneut gedriftet: v5.31.0–v5.36.0 (07./08.08.2026) wurden committet,
 # ohne diese Konstante mitzuziehen. Verlaessliche Codestand-Zuordnung im
 # Track Record laeuft seit 12.08.2026 ueber aggSha (GITHUB_SHA) in tr_layer.py.
-AGGREGATOR_VERSION = "5.50.0"
+AGGREGATOR_VERSION = "5.51.0"
+# v5.51.0 (13.12.2026): Morning Briefing Schritt 3-S (uiq-tracker #110, Konzept 04, Abnahme Axel
+#   12.12.2026): daily_market_snapshot enthaelt zusaetzlich den Block "tearsheet" — eine Projektion
+#   vorhandener Master-Felder desselben Laufs (vixTerm, pcr, dixGex, iosMarket, distributionDays,
+#   sectorRS) fuer das Tearsheet im Client (Schritt 3-C, v520). Additiv; Gates, marketContext,
+#   Prompt und tr:snap unveraendert. Fehler beim Bau des Blocks -> {"_error": ...}, Snapshot bleibt.
 # v5.50.0 (11.12.2026): Morning Briefing Schritt 2 (uiq-tracker #112, Entscheidung Axel 11.12.2026,
 # Variante A). Kanonischer Tagesstand daily_market_snapshot:<R> (write-once, erster vollstaendiger
 # und validierter Lauf nach Handelsschluss von R; Validierung inkl. D26/D27-Diagnose); nicht zulaessige
@@ -10375,6 +10380,60 @@ def _prompt_line_dix_etf(dix_gex):
             + ". NIEMALS einen Wert nennen oder schätzen.")
 
 
+# v5.51.0 (#110, Schritt 3-S): Tearsheet-Block — nur Projektion vorhandener Master-Felder.
+# Feldlisten sind der Datenvertrag mit dem Client (Konzept 04 §1/§3 T); fehlende Quellfelder -> None.
+TEARSHEET_BLOCK_VERSION = 1
+_TEARSHEET_FIELDS = {
+    "vixTerm":          ("vixTerm",
+                         ("vix", "vix3m", "ratio_3m_spot", "structure", "signal")),
+    "pcr":              ("pcr",
+                         ("pcr", "source", "proxy", "signal", "date")),
+    "dixGex":           ("dixGex",
+                         ("dix", "gex", "date", "source", "dixSource", "proxy",
+                          "dixEtfBasket", "dixEtfBasketDate", "dixEtfBasketSource", "dixEtfBasketSize")),
+    "iosMarket":        ("iosMarket",
+                         ("iosMarketScore", "iosMarketRating", "iosMarketDecision", "iosMarketMode",
+                          "iosMarketTrend", "iosMarketBreadth", "iosMarketRisk",
+                          "iosMarketMom", "iosMarketRotation")),
+    "distributionDays": ("distributionDays",
+                         ("dd_spy", "dd_qqq", "dd_max", "dd_score", "dd_alert", "dd_severity", "dd_lookback")),
+}
+_TEARSHEET_SECTOR_FIELDS = ("rs5", "rs20", "rs60", "trend")
+
+
+def build_tearsheet_block(master):
+    """Projektion fuer das Client-Tearsheet (Schritt 3-S). Liest nur, schreibt nichts in master.
+    Jeder Teilblock ist ein dict mit genau den Feldern aus _TEARSHEET_FIELDS (fehlend -> None)
+    oder None, wenn die Quelle im Master fehlt bzw. kein dict ist. sectorRS kommt von der
+    obersten Master-Ebene (master["sectorRS"]), alle anderen aus master["market"]."""
+    market = master.get("market") or {}
+    out = {"version": TEARSHEET_BLOCK_VERSION}
+    for name, (key, fields) in _TEARSHEET_FIELDS.items():
+        src = market.get(key)
+        out[name] = {f: src.get(f) for f in fields} if isinstance(src, dict) else None
+    srs = master.get("sectorRS")
+    if isinstance(srs, dict):
+        out["sectorRS"] = {sym: {f: v.get(f) for f in _TEARSHEET_SECTOR_FIELDS}
+                           for sym, v in srs.items() if isinstance(v, dict)}
+    else:
+        out["sectorRS"] = None
+    return out
+
+
+def _tearsheet_block_safe(master):
+    """Fehlerisolierung (Konzept 04 §2): ein Fehler im Block-Bau gefaehrdet den Snapshot nie.
+    Die Transportprobe (gleiche Serialisierung wie push_to_cloudflare_kv, zusaetzlich ohne
+    NaN/Infinity) laeuft hier mit: ein Wert, der nicht als JSON geschrieben werden kann, fuehrt
+    zu {"_error": ...} statt zu einem Fehler beim KV-Schreiben des ganzen Snapshots (REVIEW-04)."""
+    try:
+        block = build_tearsheet_block(master)
+        json.dumps(_json_safe(block), ensure_ascii=False, allow_nan=False)
+        return block
+    except Exception as e:  # bewusst breit: der Snapshot hat Vorrang
+        log.warning(f"  [SNAPSHOT] Tearsheet-Block fehlgeschlagen: {e}")
+        return {"version": TEARSHEET_BLOCK_VERSION, "_error": f"{type(e).__name__}: {e}"}
+
+
 def generate_daily_snapshot(master):
     """Generiert das Morning Briefing serverseitig via Anthropic API.
 
@@ -10606,6 +10665,7 @@ def generate_daily_snapshot(master):
             "strategyGates":    gates,   # MCM: deterministische Ampel, identisch zur Client-Berechnung
             "finArchive":       master.get("finArchive", {}),   # Russell3000-Shard-Status (fin_layer)
             "ivArchive":        master.get("ivArchive",  {}),   # IV-Archiv-Status (iv_layer)
+            "tearsheet":        _tearsheet_block_safe(master),  # v5.51.0 (#110): Projektion fuer Client-Tearsheet
         }
     except Exception as e:
         log.warning(f"  [SNAPSHOT] Fehler: {e}")
