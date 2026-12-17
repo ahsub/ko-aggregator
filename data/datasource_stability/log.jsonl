@@ -512,3 +512,5 @@
 {"ts":"2026-12-16T23:26:19Z","source":"cboe_vix","http_code":"307","bytes":"169","seconds":"0.081286","last_modified":""}
 {"ts":"2026-12-17T11:40:56Z","source":"squeezemetrics_dix","http_code":"200","bytes":"225568","seconds":"0.413919","last_modified":"Wed, 16 Dec 2026 22:59:34 GMT"}
 {"ts":"2026-12-17T11:40:56Z","source":"cboe_vix","http_code":"307","bytes":"169","seconds":"0.039754","last_modified":""}
+{"ts":"2026-12-17T21:14:36Z","source":"squeezemetrics_dix","http_code":"200","bytes":"225568","seconds":"0.121896","last_modified":"Wed, 16 Dec 2026 22:59:34 GMT"}
+{"ts":"2026-12-17T21:14:36Z","source":"cboe_vix","http_code":"307","bytes":"169","seconds":"0.038988","last_modified":""}
