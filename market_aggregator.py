@@ -1307,7 +1307,16 @@ from pathlib import Path
 # ⚠️ Erneut gedriftet: v5.31.0–v5.36.0 (07./08.08.2026) wurden committet,
 # ohne diese Konstante mitzuziehen. Verlaessliche Codestand-Zuordnung im
 # Track Record laeuft seit 12.08.2026 ueber aggSha (GITHUB_SHA) in tr_layer.py.
-AGGREGATOR_VERSION = "5.51.0"
+AGGREGATOR_VERSION = "5.52.0"
+# v5.52.0 (Entwurf, uiq-tracker #144, Vorlage PRODUKTIONSSCHRITT-ABRUF-DIAGNOSE): REIN BEOBACHTEND.
+#   fetch_batch protokolliert (1) das tatsaechlich gebildete Abfragefenster je Aufruf ([ABRUF-FENSTER])
+#   und (2) fuer das Referenzsymbol SPY genau eine Audit-Zeile ([ABRUF-SPY] SPY_FETCH_AUDIT {json}) mit
+#   jedem tatsaechlich ausgefuehrten Versuch (Zeilenzahl, Ergebnis, bei Ausnahme nur die Fehlerart;
+#   bei Ausnahme nach gelieferter Tabelle bleibt deren Zeilenzahl erhalten),
+#   dem ausgewaehlten Versuch, Grund und Status. Erzeugt aus denselben Objekten, die fetch_one
+#   zurueckgibt. Keine Kurswerte. Die Audit-Funktionen fangen eigene Fehler selbst ab und koennen
+#   den Abruf nicht beeinflussen. Keine Aenderung an Abrufparametern, Versuchsfolge, Schwelle,
+#   Daten, Scores, Gates, Snapshot oder tr:snap; keine zusaetzlichen Netzwerkzugriffe.
 # v5.51.0 (13.12.2026): Morning Briefing Schritt 3-S (uiq-tracker #110, Konzept 04, Abnahme Axel
 #   12.12.2026): daily_market_snapshot enthaelt zusaetzlich den Block "tearsheet" — eine Projektion
 #   vorhandener Master-Felder desselben Laufs (vixTerm, pcr, dixGex, iosMarket, distributionDays,
@@ -7306,16 +7315,50 @@ def fetch_batch(tickers, period="1y", max_workers=12):
     from datetime import datetime as _dt, timedelta as _td
     _end_s   = _dt.now().strftime("%Y-%m-%d")
     _start_s = (_dt.now() - _td(days=730)).strftime("%Y-%m-%d")
+    # v5.52.0 (#144, rein beobachtend): tatsaechlich gebildetes Abfragefenster dieses Aufrufs.
+    log.info(f"[ABRUF-FENSTER] start={_start_s} end={_end_s} n={len(tickers)} threads={max_workers}")
+
+    # v5.52.0 (#144): Audit des SPY-Abrufwegs. Beide Hilfsfunktionen fangen jeden eigenen Fehler
+    # ab, damit die Diagnose den Abruf (Versuchsfolge, Rueckgabe) nie beeinflussen kann.
+    def _audit_versuch(audit, versuch, df=None, ergebnis=None, fehler=None):
+        if audit is None:
+            return
+        try:
+            eintrag = {"versuch": versuch,
+                       "zeilen": None if df is None else int(len(df)),
+                       "ergebnis": ergebnis}
+            if fehler is not None:
+                eintrag["fehlerart"] = type(fehler).__name__
+            audit.append(eintrag)
+        except Exception:
+            pass
+
+    def _audit_schreiben(audit, ticker, ausgewaehlt=None, df=None):
+        if audit is None:
+            return
+        try:
+            zeile = {"event": "SPY_FETCH_AUDIT", "symbol": ticker,
+                     "start": _start_s, "end": _end_s, "schwelle": 20,
+                     "versuche": audit,
+                     "ausgewaehlt": ausgewaehlt,
+                     "zeilen_ausgewaehlt": None if df is None else int(len(df)),
+                     "grund": "zeilen>=schwelle" if ausgewaehlt else "kein_versuch_ueber_schwelle",
+                     "status": "erfolg" if ausgewaehlt else "fehlgeschlagen"}
+            log.info("[ABRUF-SPY] " + json.dumps(zeile, ensure_ascii=False, separators=(",", ":")))
+        except Exception:
+            pass
 
     def fetch_one(ticker):
         # start/end aus äusserem Scope (kein Import-Lock-Problem)
         start_s, end_s = _start_s, _end_s
+        _audit = [] if ticker == "SPY" else None   # v5.52.0: nur Referenzsymbol SPY
 
         for attempt, kwargs in [
             ("2y_explicit", {"start": start_s, "end": end_s}),
             ("1y_fallback", {"period": "1y"}),
             ("6mo_fallback", {"period": "6mo"}),
         ]:
+            df = None   # v5.52.0: je Versuch neu, damit das Audit nie eine Tabelle eines frueheren Versuchs meldet
             try:
                 df = yf.download(ticker, interval="1d",
                                  auto_adjust=True, progress=False, threads=False,
@@ -7323,9 +7366,16 @@ def fetch_batch(tickers, period="1y", max_workers=12):
                 if df is not None and len(df) >= 20:
                     if hasattr(df.columns, 'levels'):
                         df.columns = df.columns.get_level_values(0)
+                    _audit_versuch(_audit, attempt, df, "angenommen")
+                    _audit_schreiben(_audit, ticker, attempt, df)
                     return ticker, df
+                _audit_versuch(_audit, attempt, df,
+                               "keine_daten" if df is None else "unter_schwelle")
             except Exception as e:
                 log.warning(f"  {ticker} ({attempt}): {e}")
+                # v5.52.0: df ist None bei Ausnahme in yf.download, sonst die gelieferte Tabelle
+                _audit_versuch(_audit, attempt, df, "ausnahme", e)
+        _audit_schreiben(_audit, ticker)
         return ticker, None
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
