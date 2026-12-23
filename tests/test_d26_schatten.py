@@ -149,7 +149,7 @@ def test_main_exit_null_bei_fehler(monkeypatch):
     buf = io.StringIO()
     with redirect_stdout(buf):
         assert ds.main() == 0
-    assert "Abbruch" in buf.getvalue()
+    assert '"status": "abbruch"' in buf.getvalue()
 
 
 def _wf():
@@ -176,3 +176,66 @@ def test_workflow_job():
 def test_aggregate_ruft_schatten_nicht_auf():
     agg = yaml.safe_dump(_wf()["jobs"]["aggregate"])
     assert "d26_schatten" not in agg and "D26_SCHATTEN" not in agg
+
+
+class _Seltsam:
+    """Objekt mit mehrdeutigem bzw. werfendem Vergleich (PB05-2)."""
+    def __ne__(self, other):
+        raise ValueError("mehrdeutig")
+    __eq__ = __ne__
+    def __float__(self):
+        return 100.0
+
+
+@pytest.mark.parametrize("spalte", ["Close", "Adj Close"])
+@pytest.mark.parametrize("wert", ["100", "nan", _Seltsam(), np.array([1.0, 2.0])])
+def test_ungueltige_typen_nicht_auswertbar(spalte, wert):
+    df = _df(100.0, 100.0).astype({spalte: object})
+    df.iat[-1, df.columns.get_loc(spalte)] = wert
+    assert ds.einordnen(df) == "nicht_auswertbar"
+
+
+def test_numpy_zahlen_gelten():
+    df = _df(100.0, 100.0).astype({"Close": "float32"})
+    assert ds.einordnen(df) == "sauber"
+
+
+def test_yfinance_fehlerlog_tickerfrei(monkeypatch, capfd, caplog):
+    """PB05-1: echte yfinance-1.5.2-Logging-Strecke (multi.download -> logger.error mit Symbol)."""
+    import logging
+    import yfinance as yf
+    import yfinance.multi as yfm
+
+    class _KaputtTicker:
+        def __init__(self, *a, **k):
+            self._price_history = None
+        def history(self, *a, **k):
+            raise RuntimeError("netzfehler-test")
+
+    monkeypatch.setattr(yfm, "Ticker", _KaputtTicker)
+    sym = "ZZQXTESTSYM"
+    lg = logging.getLogger("yfinance")
+    alt = (lg.disabled, lg.propagate, lg.level, list(lg.handlers))
+    try:
+        # Kontrolle: ohne Stummschaltung erscheint das Symbol (der Pfad wird wirklich durchlaufen)
+        lg.disabled, lg.propagate = False, True
+        lg.setLevel(logging.NOTSET)
+        with caplog.at_level(logging.ERROR):
+            yf.download(sym, start="2026-01-01", end="2026-01-10", progress=False, threads=False)
+        kontrolle = caplog.text + "".join(capfd.readouterr())
+        assert sym in kontrolle
+        caplog.clear()
+        # Prüfung: mit Stummschaltung und leise() erscheint es nirgends
+        ds.stumm_schalten()
+        with caplog.at_level(logging.DEBUG):
+            erg = ds.lauf([sym], lambda t: ds.yf_laden(yf, t, "2026-01-01", "2026-01-10"))
+            print("[D26-SCHATTEN] " + json.dumps(erg))
+        aus = caplog.text + "".join(capfd.readouterr())
+        assert sym not in aus and sym.lower() not in aus.lower()
+        assert erg["kategorien"]["nicht_auswertbar"] == 1
+    finally:
+        lg.disabled, lg.propagate = alt[0], alt[1]
+        lg.setLevel(alt[2])
+        for h in alt[3]:
+            if h not in lg.handlers:
+                lg.addHandler(h)

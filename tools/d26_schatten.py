@@ -1,6 +1,9 @@
 """D26-Schattenstufe C1 (Entscheidungsvorlage Schritt C, Fassung 4/5; Prüfbericht 04: C1 freigabefähig mit Hinweisen).
 
-REIN BEOBACHTEND. Läuft als eigener Job `d26-schatten` NACH dem Job `aggregate`
+REIN BEOBACHTEND. Fassung nach Prüfbericht 05: Logger 'yfinance' abgeschaltet und
+Bibliotheksausgaben verworfen (PB05-1); nur echte Zahlen gelten als Kurs, nur None/NaN/pandas.NA
+als fehlend (PB05-2); Feld 'status' ok/abbruch (PB05-H2).
+ Läuft als eigener Job `d26-schatten` NACH dem Job `aggregate`
 (needs: aggregate) und ändert nichts: kein Snapshot, kein KV, kein Archiv, keine Secrets.
 
 Ruft für das Referenzsymbol und eine feste Stichprobe von 20 US-Tickern je EINMAL
@@ -24,7 +27,10 @@ Die Diagnose des Produktionslaufs (meta.data_integrity, v5.48.0) liest dieses Sk
 der Abgleich erfolgt in der Auswertung. Fehlt sie, gilt der Produktionsbefund als "unbekannt",
 nicht als null (Prüfbericht 04, PB04-H1).
 """
+import contextlib
+import io
 import json
+import logging
 import math
 import os
 import sys
@@ -47,25 +53,33 @@ def stichprobe(us_tickers, n=STICHPROBE_N):
     return liste[::k][:n]
 
 
-def _gueltig(x):
-    """Zahl (nicht bool), endlich, > 0."""
-    if isinstance(x, bool) or x is None:
-        return False
+def _ist_zahl(x):
+    """Echter numerischer Typ (int/float, auch numpy), kein bool, keine Zeichenkette (PB05-2)."""
     try:
-        f = float(x)
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(f) and f > 0
+        import numpy as np
+        zahl = (int, float, np.integer, np.floating)
+        bools = (bool, np.bool_)
+    except Exception:  # pragma: no cover
+        zahl, bools = (int, float), (bool,)
+    return isinstance(x, zahl) and not isinstance(x, bools)
+
+
+def _gueltig(x):
+    """Echte Zahl, endlich, > 0."""
+    return _ist_zahl(x) and math.isfinite(float(x)) and float(x) > 0
 
 
 def _fehlt(x):
-    """None, NaN oder pandas.NA."""
+    """Ausschliesslich None, NaN (float/numpy) oder pandas.NA (PB05-2)."""
     if x is None:
         return True
     try:
-        return bool(x != x)          # NaN != NaN
-    except Exception:                # pandas.NA: bool(NA) wirft
-        return True
+        import pandas as pd
+        if x is pd.NA:
+            return True
+    except Exception:  # pragma: no cover
+        pass
+    return _ist_zahl(x) and isinstance(float(x), float) and math.isnan(float(x))
 
 
 def einordnen(df):
@@ -146,6 +160,30 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S):
     }
 
 
+def stumm_schalten():
+    """PB05-1: Der Logger 'yfinance' schreibt bei Abruffehlern Symbole. Im oeffentlichen
+    Jobprotokoll darf nichts davon erscheinen: Logger abschalten, nicht weiterreichen."""
+    lg = logging.getLogger("yfinance")
+    lg.disabled = True
+    lg.propagate = False
+    lg.setLevel(logging.CRITICAL + 10)
+    for h in list(lg.handlers):
+        lg.removeHandler(h)
+
+
+def leise(fn, *args, **kwargs):
+    """Ruft fn auf und verwirft alles, was dabei auf stdout/stderr geschrieben wird (PB05-1)."""
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return fn(*args, **kwargs)
+
+
+def yf_laden(yf, t, start_s, end_s):
+    return leise(yf.download, t, start=start_s, end=end_s, interval="1d",
+                 auto_adjust=False, actions=True, progress=False,
+                 threads=False, multi_level_index=False,
+                 timeout=ABRUF_TIMEOUT_S)
+
+
 def _us_tickers():
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     import ticker_master as tm
@@ -158,21 +196,17 @@ def main():
         return 0
     try:
         import yfinance as yf
+        stumm_schalten()
         start_s, end_s = zeitfenster()
-
-        def laden(t):
-            return yf.download(t, start=start_s, end=end_s, interval="1d",
-                               auto_adjust=False, actions=True, progress=False,
-                               threads=False, multi_level_index=False,
-                               timeout=ABRUF_TIMEOUT_S)
-
         tickers = [REFERENZ] + stichprobe(_us_tickers())
-        erg = lauf(tickers, laden)
+        erg = lauf(tickers, lambda t: yf_laden(yf, t, start_s, end_s))
+        erg["status"] = "ok"
         erg["yfinance"] = getattr(yf, "__version__", None)
         erg["fenster"] = {"start": start_s, "end": end_s}
         print("[D26-SCHATTEN] " + json.dumps(erg, ensure_ascii=False, sort_keys=True))
-    except Exception as e:  # nie den Job scheitern lassen
-        print(f"[D26-SCHATTEN] Abbruch: {type(e).__name__}")
+    except Exception as e:  # nie den Job scheitern lassen (PB05-H2: Status maschinenlesbar)
+        print("[D26-SCHATTEN] " + json.dumps({"schema": "d26_schatten/1", "status": "abbruch",
+                                              "fehlerart": type(e).__name__}))
     return 0
 
 
