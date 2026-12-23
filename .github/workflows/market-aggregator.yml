@@ -565,3 +565,44 @@ jobs:
       # v1.6 (29.09.2026): Step "Upload artifact" entfernt — das Artefakt
       # (volles master_market_data.json) war bei einem oeffentlichen Repo fuer
       # jeden eingeloggten GitHub-Nutzer herunterladbar. Ersatz: uiq-archive.
+
+  # D26-Schattenstufe C1 (Entscheidungsvorlage Schritt C, uiq-tracker; Prüfbericht 04 (D26
+  # Schritt C): C1 freigabefähig mit Hinweisen). REIN BEOBACHTEND, eigener Job NACH `aggregate`
+  # einschliesslich aller Sicherungs- und Archivschritte. Der Job `aggregate` und
+  # market_aggregator.py bleiben unveraendert. Harte Obergrenze: timeout-minutes 5 (GitHub);
+  # continue-on-error: ein Fehler hier laesst den Workflow nicht fehlschlagen. Keine Secrets,
+  # nur Leserechte, schreibt nichts ausser seinem Protokoll (Zaehlwerte, keine Tickernamen).
+  # Schalter: D26_SCHATTEN unten ('true' = an; Rueckfall: 'false' oder Revert).
+  # Die Cron-Zeichenkette in 'if' muss der Cron-Zeile oben entsprechen (wie EOD_RUN_CRON in
+  # 'aggregate'; Job-Umgebungen sind in jobs.<id>.if nicht verfuegbar). Test: test_d26_schatten.py.
+  d26-schatten:
+    needs: aggregate
+    if: always() && needs.aggregate.result != 'skipped' && (github.event.schedule == '00 22 * * 1-5' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    env:
+      D26_SCHATTEN: 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Python 3.11 Setup
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies (yfinance gepinnt wie aggregate)
+        run: |
+          pip install --upgrade pip
+          pip install "yfinance==1.5.2" requests numpy pandas
+
+      - name: Clear yfinance cache
+        run: rm -rf ~/.cache/py-yfinance/ || true
+
+      - name: D26-Schatten (nur Beobachtung)
+        run: python tools/d26_schatten.py
