@@ -62,9 +62,20 @@ GESAMTGRENZE_S = 120.0
 ABRUF_TIMEOUT_S = 10
 KATEGORIEN = ("sauber", "fall_a", "fall_b", "nicht_auswertbar")
 ZEITKLASSEN = ("nach_schluss", "vor_schluss", "anderer_tag", "unbekannt")
-# NYSE-Handelsschluss 13:00 ET an verkürzten Tagen (Quelle: nyse.com, Holidays & Trading Hours;
-# 24.12.2026 im Prüfbericht 02 (D26 Schritt C) unabhängig bestätigt); sonst 16:00 ET.
-NYSE_FRUEHSCHLUSS = frozenset(["2026-11-27", "2026-12-24"])
+# NYSE-Handelsschluss 13:00 ET an verkürzten Tagen, sonst 16:00 ET (PB07-1).
+# Quellen: nyse.com, Holidays & Trading Hours (2026: 27.11., 24.12.); ICE/NYSE-Mitteilung
+# „NYSE Group Announces 2027, 2028 and 2029 Holiday and Early Closings Calendar“ vom 22.12.2026
+# (2027: 26.11.; 2028: 03.07., 24.11.; 2029: 03.07., 23.11., 24.12.).
+# Pflege: bei jeder neuen NYSE-Kalendermitteilung (üblich im Dezember) ergänzen und
+# KALENDER_GUELTIG_BIS anheben (H07-2). Ausserhalb des Gueltigkeitsbereichs: Zeitklasse "unbekannt".
+NYSE_FRUEHSCHLUSS = frozenset([
+    "2026-11-27", "2026-12-24",
+    "2027-11-26",
+    "2028-07-03", "2028-11-24",
+    "2029-07-03", "2029-11-23", "2029-12-24",
+])
+KALENDER_GUELTIG_AB = "2026-01-01"
+KALENDER_GUELTIG_BIS = "2029-12-31"
 
 
 def stichprobe(us_tickers, n=STICHPROBE_N):
@@ -162,13 +173,31 @@ def _als_utc(t):
     return None
 
 
+def gueltiges_datum(r):
+    """'JJJJ-MM-TT' als echtes Kalenderdatum -> derselbe String; sonst None (PB07-2)."""
+    import re
+    from datetime import date
+    if not isinstance(r, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", r):
+        return None
+    try:
+        date.fromisoformat(r)
+    except ValueError:
+        return None
+    return r
+
+
 def meta_einordnen(meta, r_datum):
-    """Metadaten der Antwort -> (preis_vorhanden: bool, zeitklasse: str). r_datum: 'JJJJ-MM-TT' oder None."""
+    """Metadaten der Antwort -> (preis_vorhanden: bool, zeitklasse: str).
+    Zeitklasse "unbekannt", wenn Zeit oder Datum R nicht auswertbar sind oder R ausserhalb des
+    gepflegten NYSE-Kalenders liegt (PB07-1, PB07-2)."""
     if not isinstance(meta, dict):
         return False, "unbekannt"
     preis = _gueltig(meta.get("regularMarketPrice"))
     t = _als_utc(meta.get("regularMarketTime"))
-    if t is None or not r_datum or _NY is None:
+    r_datum = gueltiges_datum(r_datum)
+    if t is None or r_datum is None or _NY is None:
+        return preis, "unbekannt"
+    if not (KALENDER_GUELTIG_AB <= r_datum <= KALENDER_GUELTIG_BIS):
         return preis, "unbekannt"
     try:
         ny = t.astimezone(_NY)

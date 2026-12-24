@@ -405,3 +405,45 @@ def test_finnhub_http_fehler(monkeypatch):
             return {}
     monkeypatch.setattr(requests, "get", lambda *a, **k: _A())
     assert ds.finnhub_laden("A", "k") is None
+
+
+# ── PB07-1 / PB07-2 ───────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("tag", ["2026-11-27", "2026-12-24", "2027-11-26", "2028-07-03",
+                                 "2028-11-24", "2029-07-03", "2029-11-23", "2029-12-24"])
+def test_fruehschluss_alle_bekannten_tage(tag):
+    m = lambda hhmm: {"regularMarketPrice": 1.0, "regularMarketTime": _ts(f"{tag}T{hhmm}:00")}
+    assert ds.meta_einordnen(m("12:59"), tag) == (True, "vor_schluss")
+    assert ds.meta_einordnen(m("13:00"), tag) == (True, "nach_schluss")
+    assert ds.meta_einordnen(m("14:00"), tag) == (True, "nach_schluss")   # PB07-1 Gegenprobe
+
+
+def test_regulaerer_tag_16_uhr():
+    m = lambda hhmm: {"regularMarketPrice": 1.0, "regularMarketTime": _ts(f"2027-11-24T{hhmm}:00")}
+    assert ds.meta_einordnen(m("14:00"), "2027-11-24")[1] == "vor_schluss"
+    assert ds.meta_einordnen(m("16:00"), "2027-11-24")[1] == "nach_schluss"
+
+
+@pytest.mark.parametrize("tag", ["2030-01-02", "2025-12-31"])
+def test_ausserhalb_kalender_unbekannt(tag):
+    m = {"regularMarketPrice": 1.0, "regularMarketTime": _ts(f"{tag}T16:30:00")}
+    assert ds.meta_einordnen(m, tag) == (True, "unbekannt")
+
+
+@pytest.mark.parametrize("r", [None, "kaputt", "NaT", "2026-02-30", "2026-12-23x", 20261223, b"2026-12-23"])
+def test_ungueltiges_referenzdatum_unbekannt(r):
+    m = {"regularMarketPrice": 1.0, "regularMarketTime": _ts("2026-12-23T16:30:00")}
+    assert ds.meta_einordnen(m, r) == (True, "unbekannt")
+
+
+def test_gueltiges_datum_anderer_tag_bleibt():
+    m = {"regularMarketPrice": 1.0, "regularMarketTime": _ts("2026-12-22T16:30:00")}
+    assert ds.meta_einordnen(m, "2026-12-23") == (True, "anderer_tag")
+
+
+def test_letztes_datum_nat_wird_unbekannt():
+    df = _df(np.nan, np.nan)
+    df.index = pd.DatetimeIndex([pd.Timestamp("2026-12-22"), pd.NaT])
+    d = ds._letztes_datum(df)
+    m = {"regularMarketPrice": 1.0, "regularMarketTime": _ts("2026-12-23T16:30:00")}
+    assert ds.meta_einordnen(m, d)[1] == "unbekannt"
