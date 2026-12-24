@@ -129,7 +129,9 @@ def test_ausnahme_und_ausgabe_ohne_ticker_und_kurse():
     k = erg["kategorien"]
     assert k["davon_ausnahme"] == 1 and k["fall_a"] == 1 and k["sauber"] == 1
     assert k["nicht_auswertbar"] == 2
-    assert erg["referenzsymbol"] == {"kategorie": "fall_a", "letztes_datum": "2026-12-22"}
+    ref = erg["referenzsymbol"]
+    assert ref["kategorie"] == "fall_a" and ref["letztes_datum"] == "2026-12-22"
+    assert ref["meta_preis"] is False and ref["meta_zeit"] == "unbekannt"
     text = json.dumps(erg)
     for verboten in ("SPY", '"A"', '"B"', '"C"', "123.45", "678.9"):
         assert verboten not in text
@@ -201,18 +203,13 @@ def test_numpy_zahlen_gelten():
 
 
 def test_yfinance_fehlerlog_tickerfrei(monkeypatch, capfd, caplog):
-    """PB05-1: echte yfinance-1.5.2-Logging-Strecke (multi.download -> logger.error mit Symbol)."""
+    """PB05-1 (für C1b angepasst): echte yfinance-1.5.2-Strecke Ticker.history -> fehlende Zeitzone
+    -> logger.error mit Symbol (scrapers/history.py Z. 128-139). Kein Netz: _get_ticker_tz -> None."""
     import logging
     import yfinance as yf
-    import yfinance.multi as yfm
+    import yfinance.base as yfb
 
-    class _KaputtTicker:
-        def __init__(self, *a, **k):
-            self._price_history = None
-        def history(self, *a, **k):
-            raise RuntimeError("netzfehler-test")
-
-    monkeypatch.setattr(yfm, "Ticker", _KaputtTicker)
+    monkeypatch.setattr(yfb.TickerBase, "_get_ticker_tz", lambda self, timeout: None)
     sym = "ZZQXTESTSYM"
     lg = logging.getLogger("yfinance")
     alt = (lg.disabled, lg.propagate, lg.level, list(lg.handlers))
@@ -221,14 +218,15 @@ def test_yfinance_fehlerlog_tickerfrei(monkeypatch, capfd, caplog):
         lg.disabled, lg.propagate = False, True
         lg.setLevel(logging.NOTSET)
         with caplog.at_level(logging.ERROR):
-            yf.download(sym, start="2026-01-01", end="2026-01-10", progress=False, threads=False)
+            yf.Ticker(sym).history(start="2026-01-01", end="2026-01-10", interval="1d",
+                                   auto_adjust=False, actions=True)
         kontrolle = caplog.text + "".join(capfd.readouterr())
         assert sym in kontrolle
         caplog.clear()
         # Prüfung: mit Stummschaltung und leise() erscheint es nirgends
         ds.stumm_schalten()
         with caplog.at_level(logging.DEBUG):
-            erg = ds.lauf([sym], lambda t: ds.yf_laden(yf, t, "2026-01-01", "2026-01-10"))
+            erg = ds.lauf([sym], lambda x: ds.yf_laden(yf, x, "2026-01-01", "2026-01-10"))
             print("[D26-SCHATTEN] " + json.dumps(erg))
         aus = caplog.text + "".join(capfd.readouterr())
         assert sym not in aus and sym.lower() not in aus.lower()
@@ -239,3 +237,96 @@ def test_yfinance_fehlerlog_tickerfrei(monkeypatch, capfd, caplog):
         for h in alt[3]:
             if h not in lg.handlers:
                 lg.addHandler(h)
+
+
+# ── C1b: Volumen und Metadaten ────────────────────────────────────────────────
+
+def _ts(ny_iso):
+    from zoneinfo import ZoneInfo
+    from datetime import datetime
+    return int(datetime.fromisoformat(ny_iso).replace(tzinfo=ZoneInfo("America/New_York")).timestamp())
+
+
+@pytest.mark.parametrize("meta,r,erwartet", [
+    ({"regularMarketPrice": 500.0, "regularMarketTime": _ts("2026-12-23T16:00:00")}, "2026-12-23", (True, "nach_schluss")),
+    ({"regularMarketPrice": 500.0, "regularMarketTime": _ts("2026-12-23T15:59:00")}, "2026-12-23", (True, "vor_schluss")),
+    ({"regularMarketPrice": 500.0, "regularMarketTime": _ts("2026-12-24T13:00:00")}, "2026-12-24", (True, "nach_schluss")),
+    ({"regularMarketPrice": 500.0, "regularMarketTime": _ts("2026-12-24T12:59:00")}, "2026-12-24", (True, "vor_schluss")),
+    ({"regularMarketPrice": 500.0, "regularMarketTime": _ts("2026-12-22T16:00:00")}, "2026-12-23", (True, "anderer_tag")),
+    ({"regularMarketPrice": "500", "regularMarketTime": _ts("2026-12-23T16:00:00")}, "2026-12-23", (False, "nach_schluss")),
+    ({"regularMarketPrice": float("nan"), "regularMarketTime": None}, "2026-12-23", (False, "unbekannt")),
+    ({"regularMarketPrice": 500.0, "regularMarketTime": "x"}, "2026-12-23", (True, "unbekannt")),
+    ({"regularMarketPrice": 500.0, "regularMarketTime": _ts("2026-12-23T16:00:00")}, None, (True, "unbekannt")),
+    ({}, "2026-12-23", (False, "unbekannt")),
+    (None, "2026-12-23", (False, "unbekannt")),
+    ("kaputt", "2026-12-23", (False, "unbekannt")),
+])
+def test_meta_einordnen(meta, r, erwartet):
+    assert ds.meta_einordnen(meta, r) == erwartet
+
+
+def test_meta_zeit_als_datetime():
+    from datetime import datetime, timezone
+    t = datetime(2026, 12, 23, 21, 30, tzinfo=timezone.utc)   # 16:30 ET
+    assert ds.meta_einordnen({"regularMarketPrice": 1.0, "regularMarketTime": t}, "2026-12-23") == (True, "nach_schluss")
+    naiv = datetime(2026, 12, 23, 21, 30)
+    assert ds.meta_einordnen({"regularMarketPrice": 1.0, "regularMarketTime": naiv}, "2026-12-23")[1] == "unbekannt"
+
+
+@pytest.mark.parametrize("v,erwartet", [(1000, True), (0, False), (np.nan, None), ("5", None), (True, None)])
+def test_volumen_positiv(v, erwartet):
+    df = _df(np.nan, np.nan).astype({"Volume": object})
+    df.iat[-1, df.columns.get_loc("Volume")] = v
+    assert ds.volumen_positiv(df) is erwartet
+
+
+def test_volumen_strukturfehler():
+    assert ds.volumen_positiv(None) is None
+    assert ds.volumen_positiv(pd.DataFrame()) is None
+    assert ds.volumen_positiv(_df(1.0, 1.0).drop(columns=["Volume"])) is None
+
+
+def test_lauf_zaehlt_metadaten_je_kategorie_ohne_preise():
+    meta = {"regularMarketPrice": 987.65, "regularMarketTime": _ts("2026-12-22T16:05:00")}
+
+    def laden(x):
+        return (_df(np.nan, np.nan), meta) if x == "SPY" else (_df(100.0, 100.0), None)
+
+    erg = ds.lauf(["SPY", "A"], laden)
+    mz = erg["metadaten_je_kategorie"]
+    assert mz["fall_b"]["preis_ja"] == 1 and mz["fall_b"]["nach_schluss"] == 1
+    assert mz["sauber"]["preis_nein"] == 1 and mz["sauber"]["unbekannt"] == 1
+    assert erg["volumen_letzte_zeile_positiv"] == {"ja": 2, "nein": 0, "unbekannt": 0}
+    ref = erg["referenzsymbol"]
+    assert ref["kategorie"] == "fall_b" and ref["meta_preis"] is True and ref["meta_zeit"] == "nach_schluss"
+    assert "987.65" not in json.dumps(erg) and "SPY" not in json.dumps(erg)
+
+
+def test_lauf_kennzeichnung(monkeypatch):
+    monkeypatch.setenv("D26_SCHATTEN", "true")
+    monkeypatch.setenv("D26_SCHATTEN_LAUF", "tag_06")
+    import yfinance as yf
+    monkeypatch.setattr(ds, "_us_tickers", lambda: ["A", "B"])
+    monkeypatch.setattr(ds, "yf_laden", lambda y, t, s, e: (_df(100.0, 100.0), None))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert ds.main() == 0
+    zeile = buf.getvalue().strip().split("[D26-SCHATTEN] ", 1)[1]
+    erg = json.loads(zeile)
+    assert erg["lauf"] == "tag_06" and erg["status"] == "ok" and erg["gemessen_utc"].endswith("Z")
+
+
+WF_TAG = os.path.join(ROOT, ".github", "workflows", "d26-schatten-tag.yml")
+
+
+def test_workflow_tagesmessung():
+    with open(WF_TAG, encoding="utf-8") as f:
+        wf = yaml.safe_load(f)
+    trig = wf.get("on") or wf.get(True)
+    assert list(trig.keys()) == ["schedule"]                    # kein manueller Start
+    assert wf["permissions"] == {"contents": "read"}
+    job = wf["jobs"]["d26-schatten-tag"]
+    assert job["timeout-minutes"] == 5 and job["continue-on-error"] is True
+    assert job["env"] == {"D26_SCHATTEN": "true", "D26_SCHATTEN_LAUF": "tag"}
+    assert "secrets." not in yaml.safe_dump(wf)
+    assert job["steps"][-1]["run"].strip() == "python tools/d26_schatten.py"
