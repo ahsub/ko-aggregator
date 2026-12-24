@@ -26,7 +26,6 @@ jobs:
     env:
       D26_SCHATTEN: 'true'
       D26_SCHATTEN_LAUF: 'tag'
-      FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,4 +46,8 @@ jobs:
         run: rm -rf ~/.cache/py-yfinance/ || true
 
       - name: D26-Schatten Tagesmessung (nur Beobachtung)
+        # Finnhub-Vergleich (Axel 24.12.2026, 07:12): Secret NUR in diesem Schritt (PB08-1);
+        # fehlt es, laeuft der Schatten ohne Finnhub ("finnhub_status": "kein_schluessel").
+        env:
+          FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
         run: python tools/d26_schatten.py

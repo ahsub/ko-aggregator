@@ -160,6 +160,31 @@ def _wf():
         return yaml.safe_load(f)
 
 
+def _secret_nur_im_letzten_schritt(job):
+    """PB08-1: FINNHUB_KEY nur in der env des Schritts, der das Skript startet."""
+    assert "secrets." not in yaml.safe_dump(job.get("env", {}))
+    *vorher, letzter = job["steps"]
+    for st in vorher:
+        assert "secrets." not in yaml.safe_dump(st), st.get("name")
+    assert letzter["run"].strip() == "python tools/d26_schatten.py"
+    assert letzter["env"] == {"FINNHUB_KEY": "${{ secrets.FINNHUB_KEY }}"}
+    assert re.findall(r"secrets\.(\w+)", yaml.safe_dump(job)) == ["FINNHUB_KEY"]
+
+
+def test_secret_position_gegenprobe():
+    """Gegenprobe zu PB08-1: Secret auf Job-Ebene oder in fremdem Schritt wird erkannt."""
+    gut = {"env": {"D26_SCHATTEN": "true"},
+           "steps": [{"name": "Checkout"}, {"env": {"FINNHUB_KEY": "${{ secrets.FINNHUB_KEY }}"},
+                                             "run": "python tools/d26_schatten.py"}]}
+    _secret_nur_im_letzten_schritt(gut)
+    job_ebene = {"env": {"FINNHUB_KEY": "${{ secrets.FINNHUB_KEY }}"}, "steps": gut["steps"]}
+    fremd = {"env": {}, "steps": [{"name": "pip", "env": {"FINNHUB_KEY": "${{ secrets.FINNHUB_KEY }}"}},
+                                  gut["steps"][1]]}
+    for schlecht in (job_ebene, fremd):
+        with pytest.raises(AssertionError):
+            _secret_nur_im_letzten_schritt(schlecht)
+
+
 def test_workflow_job():
     wf = _wf()
     job = wf["jobs"]["d26-schatten"]
@@ -168,7 +193,7 @@ def test_workflow_job():
     assert job["continue-on-error"] is True
     assert job["permissions"] == {"contents": "read"}
     assert job["env"]["D26_SCHATTEN"] == "true"
-    assert re.findall(r"secrets\.(\w+)", yaml.safe_dump(job)) == ["FINNHUB_KEY"]
+    _secret_nur_im_letzten_schritt(job)
     trig = wf.get("on") or wf.get(True)
     cron = trig["schedule"][0]["cron"]
     assert f"github.event.schedule == '{cron}'" in job["if"]
@@ -329,6 +354,7 @@ def test_workflow_tagesmessung():
     job = wf["jobs"]["d26-schatten-tag"]
     assert job["timeout-minutes"] == 5 and job["continue-on-error"] is True
     assert job["env"]["D26_SCHATTEN"] == "true" and job["env"]["D26_SCHATTEN_LAUF"] == "tag"
+    _secret_nur_im_letzten_schritt(job)
     assert re.findall(r"secrets\.(\w+)", yaml.safe_dump(wf)) == ["FINNHUB_KEY"]
     assert job["steps"][-1]["run"].strip() == "python tools/d26_schatten.py"
 
@@ -353,21 +379,26 @@ def test_finnhub_einordnen():
     assert ds.finnhub_einordnen("x", "2026-12-23", None) == (False, "unbekannt", "unvergleichbar")
 
 
-def test_finnhub_schluessel_nie_in_ausgabe(monkeypatch, capfd):
+def test_finnhub_schluessel_nie_in_ausgabe(monkeypatch, capfd, caplog):
+    """PB08-2: Schlüssel nur im Header, nie in der URL; nichts in stdout, stderr oder Logging,
+    auch bei DEBUG und bei einer Ausnahme, deren Text den Schlüssel enthält."""
+    import logging
     import requests
     geheim = "GEHEIMSCHLUESSEL123"
-    gesehen = {}
+    gesehen = []
 
     class _Antwort:
         status_code = 200
         def json(self):
             return {"c": 500.0, "t": _ts("2026-12-23T16:00:00")}
 
-    def fake_get(url, params=None, timeout=None):
-        gesehen["url"], gesehen["params"] = url, dict(params)
-        print(f"debug {url} {params}")               # würde den Schlüssel zeigen, wenn nicht verworfen
+    def fake_get(url, params=None, headers=None, timeout=None):
+        gesehen.append((url, dict(params or {}), dict(headers or {})))
+        print(f"debug {url} {params} {headers}")
+        logging.getLogger("urllib3.connectionpool").debug(f"GET {url} {headers}")
+        logging.getLogger().error(f"root {headers}")
         if params["symbol"] == "B":
-            raise RuntimeError(f"fehler mit {params['token']}")
+            raise RuntimeError(f"fehler mit {headers['X-Finnhub-Token']}")
         return _Antwort()
 
     monkeypatch.setattr(requests, "get", fake_get)
@@ -376,14 +407,43 @@ def test_finnhub_schluessel_nie_in_ausgabe(monkeypatch, capfd):
     monkeypatch.setattr(ds, "_us_tickers", lambda: ["A", "B"])
     meta = {"regularMarketPrice": 500.0, "regularMarketTime": _ts("2026-12-23T16:00:00")}
     monkeypatch.setattr(ds, "yf_laden", lambda y, t, s, e: (_df(np.nan, np.nan), meta))
-    assert ds.main() == 0
-    aus = "".join(capfd.readouterr())
-    assert geheim not in aus and "debug" not in aus
-    assert gesehen["url"] == "https://finnhub.io/api/v1/quote" and gesehen["params"]["token"] == geheim
-    erg = json.loads(aus.strip().split("[D26-SCHATTEN] ", 1)[1])
-    assert erg["finnhub_status"] == "aktiv" and erg["finnhub_ohne_antwort"] == 1
+    logging.getLogger("urllib3").setLevel(logging.DEBUG)
+    vorher = logging.root.manager.disable
+    logging.disable(logging.NOTSET)           # Logging sicher an, unabhängig von anderen Tests
+    try:
+        with caplog.at_level(logging.DEBUG):
+            assert ds.main() == 0
+        danach = logging.root.manager.disable
+    finally:
+        logging.disable(vorher)
+    aus = "".join(capfd.readouterr()) + caplog.text
+    assert geheim not in aus and "debug" not in aus and "root" not in aus
+    assert danach == logging.NOTSET                                  # leise() stellt den Zustand wieder her
+    for url, params, headers in gesehen:
+        assert url == ds.FINNHUB_URL and geheim not in url
+        assert "token" not in params and geheim not in str(params)
+        assert headers == {"X-Finnhub-Token": geheim}
+    erg = json.loads(aus.strip().split("[D26-SCHATTEN] ", 1)[1].splitlines()[0])
+    assert erg["finnhub_status"] == "schluessel_gesetzt"
+    assert erg["finnhub_abrufe"] == {"angefragt": 3, "nicht_gestartet_zeitgrenze": 0, "ohne_antwort": 1,
+                                     "antwort_ohne_preis": 0, "antwort_mit_preis": 2}
     fb = erg["finnhub_je_kategorie"]["fall_b"]
     assert fb["preis_ja"] == 2 and fb["preis_nein"] == 1 and fb["bis_0_01_pct"] == 2 and fb["unvergleichbar"] == 1
+
+
+def test_finnhub_zaehler_zeitgrenze_und_unbrauchbar():
+    t = {"now": 0.0}
+    def uhr():
+        return t["now"]
+    def laden(x):
+        t["now"] += 50.0
+        return _df(100.0, 100.0), None
+    def fh(x):
+        return {"error": "x"} if x == "SPY" else {"c": 1.0, "t": 0}
+    erg = ds.lauf(["SPY", "A", "B"], laden, uhr=uhr, grenze_s=120.0, fh_laden=fh)
+    # SPY: Zeit 50 -> angefragt; A: 100 -> angefragt; B: 150 -> beides nicht gestartet
+    assert erg["finnhub_abrufe"] == {"angefragt": 2, "nicht_gestartet_zeitgrenze": 1, "ohne_antwort": 0,
+                                     "antwort_ohne_preis": 1, "antwort_mit_preis": 1}
 
 
 def test_finnhub_ohne_schluessel(monkeypatch, capfd):

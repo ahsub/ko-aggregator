@@ -12,7 +12,9 @@ Erweiterung Finnhub (Entscheidung Axel 24.12.2026, 07:12): Ist FINNHUB_KEY geset
   einmal https://finnhub.io/api/v1/quote abgefragt (kostenloser Zugang: c, h, l, o, pc, t). Gezählt
   wird je Yahoo-Kategorie: Preis c vorhanden, Zeitklasse von t wie oben, und die Abweichung zwischen
   Finnhub c und dem Yahoo-Metadatenpreis (<=0,01 % / <=0,1 % / >0,1 % / unvergleichbar).
-  Der Schlüssel erscheint nie in der Ausgabe; bei Fehlern wird nur die Fehlerart gezählt.
+  Der Schlüssel wird nur im Header X-Finnhub-Token übertragen, nie in der URL (PB08-2); während
+  jeder Anfrage ist das gesamte Python-Logging abgeschaltet und stdout/stderr werden verworfen.
+  Er steht im Workflow nur dem Schritt zur Verfügung, der dieses Skript startet (PB08-1).
 Fassung nach Prüfbericht 05: Logger 'yfinance' abgeschaltet und
 Bibliotheksausgaben verworfen (PB05-1); nur echte Zahlen gelten als Kurs, nur None/NaN/pandas.NA
 als fehlend (PB05-2); Feld 'status' ok/abbruch (PB05-H2).
@@ -209,6 +211,7 @@ def meta_einordnen(meta, r_datum):
         return preis, "unbekannt"
 
 
+FINNHUB_URL = "https://finnhub.io/api/v1/quote"
 ABWEICHUNG = ("bis_0_01_pct", "bis_0_1_pct", "ueber_0_1_pct", "unvergleichbar")
 
 
@@ -236,8 +239,8 @@ def finnhub_laden(sym, key, timeout=ABRUF_TIMEOUT_S):
     """Eine Anfrage /quote. Rückgabe dict oder None. Keine Ausgabe, keine Fehlertexte (Schlüssel in URL)."""
     def _eins():
         import requests
-        r = requests.get("https://finnhub.io/api/v1/quote",
-                         params={"symbol": sym, "token": key}, timeout=timeout)
+        r = requests.get(FINNHUB_URL, params={"symbol": sym},
+                         headers={"X-Finnhub-Token": key}, timeout=timeout)
         if r.status_code != 200:
             return None
         j = r.json()
@@ -267,7 +270,8 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
     meta_z = {k: {"preis_ja": 0, "preis_nein": 0, **{z: 0 for z in ZEITKLASSEN}} for k in KATEGORIEN}
     fh_z = {k: {"preis_ja": 0, "preis_nein": 0, **{z: 0 for z in ZEITKLASSEN},
                 **{a: 0 for a in ABWEICHUNG}} for k in KATEGORIEN}
-    fh_fehler = 0
+    fh_zaehl = {"angefragt": 0, "nicht_gestartet_zeitgrenze": 0, "ohne_antwort": 0,
+                "antwort_ohne_preis": 0, "antwort_mit_preis": 0}
     for t in tickers:
         df, meta = None, None
         if uhr() - start >= grenze_s:
@@ -294,14 +298,19 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
         if fh_laden is not None:
             q = None
             if uhr() - start < grenze_s:
+                fh_zaehl["angefragt"] += 1
                 try:
                     q = fh_laden(t)
                 except Exception:
                     q = None
-            if q is None:
-                fh_fehler += 1
+                if q is None:
+                    fh_zaehl["ohne_antwort"] += 1
+            else:
+                fh_zaehl["nicht_gestartet_zeitgrenze"] += 1
             ym = meta.get("regularMarketPrice") if isinstance(meta, dict) else None
             fp, fz, fa = finnhub_einordnen(q, d, ym)
+            if q is not None:
+                fh_zaehl["antwort_mit_preis" if fp else "antwort_ohne_preis"] += 1
             fh_z[kat]["preis_ja" if fp else "preis_nein"] += 1
             fh_z[kat][fz] += 1
             fh_z[kat][fa] += 1
@@ -319,7 +328,7 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
         "volumen_letzte_zeile_positiv": vol,
         "metadaten_je_kategorie": meta_z,
         "finnhub_je_kategorie": fh_z if fh_laden is not None else None,
-        "finnhub_ohne_antwort": fh_fehler if fh_laden is not None else None,
+        "finnhub_abrufe": fh_zaehl if fh_laden is not None else None,
         "dauer_s": round(uhr() - start, 1),
         "hinweis": "Aussage gilt fuer die Stichprobe, nicht fuer das Gesamtuniversum; "
                    "Produktionsbefund (meta.data_integrity) wird hier nicht gelesen.",
@@ -338,9 +347,15 @@ def stumm_schalten():
 
 
 def leise(fn, *args, **kwargs):
-    """Ruft fn auf und verwirft alles, was dabei auf stdout/stderr geschrieben wird (PB05-1)."""
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        return fn(*args, **kwargs)
+    """Ruft fn auf, verwirft alles auf stdout/stderr (PB05-1) und schaltet währenddessen das
+    gesamte Python-Logging ab, auch bereits konfigurierte Handler und DEBUG (PB08-2)."""
+    vorher = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return fn(*args, **kwargs)
+    finally:
+        logging.disable(vorher)
 
 
 def yf_laden(yf, t, start_s, end_s):
@@ -379,7 +394,8 @@ def main():
         key = os.environ.get("FINNHUB_KEY", "").strip()
         fh = (lambda t: finnhub_laden(t, key)) if key else None
         erg = lauf(tickers, lambda t: yf_laden(yf, t, start_s, end_s), fh_laden=fh)
-        erg["finnhub_status"] = "aktiv" if key else "kein_schluessel"
+        # H08-2: der Status sagt nur, ob ein Schlüssel gesetzt ist; Erfolg zeigt "finnhub_abrufe".
+        erg["finnhub_status"] = "schluessel_gesetzt" if key else "kein_schluessel"
         erg["status"] = "ok"
         erg["lauf"] = os.environ.get("D26_SCHATTEN_LAUF", "nacht")
         erg["gemessen_utc"] = _dt.now(_tz.utc).strftime("%Y-%m-%dT%H:%MZ")
