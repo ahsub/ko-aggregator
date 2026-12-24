@@ -1,0 +1,53 @@
+# D26-Schattenstufe C1b, Tagesmessung (Entscheidung Axel 24.12.2026, 07:03).
+# REIN BEOBACHTEND: misst, ob und wann Yahoo die letzte Tageszeile fuellt, mit demselben Skript
+# wie der Job d26-schatten im Nachtlauf (tools/d26_schatten.py). Eigener Workflow, unabhaengig von
+# market-aggregator.yml: einziges Secret FINNHUB_KEY (Finnhub-Vergleich, Axel 24.12.2026), nur Leserechte, schreibt nichts ausser seinem Protokoll
+# (Zaehlwerte, keine Titelnamen, keine Kurse). Harte Obergrenze: timeout-minutes 5.
+# Nur Zeitplan, kein manueller Start. Rueckfall: D26_SCHATTEN 'false' oder Workflow entfernen.
+# Zeiten: 06:07 und 13:07 UTC taeglich (nach dem Nachtlauf; vor US-Handelsbeginn 14:30 UTC).
+name: D26-Schatten Tagesmessung
+
+on:
+  schedule:
+    - cron: '7 6,13 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  d26-schatten-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    env:
+      D26_SCHATTEN: 'true'
+      D26_SCHATTEN_LAUF: 'tag'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Python 3.11 Setup
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies (yfinance gepinnt wie aggregate)
+        run: |
+          pip install --upgrade pip
+          pip install "yfinance==1.5.2" requests numpy pandas
+
+      - name: Clear yfinance cache
+        run: rm -rf ~/.cache/py-yfinance/ || true
+
+      - name: D26-Schatten Tagesmessung (nur Beobachtung)
+        # Finnhub-Vergleich (Axel 24.12.2026, 07:12): Secret NUR in diesem Schritt (PB08-1);
+        # fehlt es, laeuft der Schatten ohne Finnhub ("finnhub_status": "kein_schluessel").
+        env:
+          FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
+        run: python tools/d26_schatten.py
