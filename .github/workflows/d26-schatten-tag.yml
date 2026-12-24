@@ -1,7 +1,7 @@
 # D26-Schattenstufe C1b, Tagesmessung (Entscheidung Axel 24.12.2026, 07:03).
 # REIN BEOBACHTEND: misst, ob und wann Yahoo die letzte Tageszeile fuellt, mit demselben Skript
 # wie der Job d26-schatten im Nachtlauf (tools/d26_schatten.py). Eigener Workflow, unabhaengig von
-# market-aggregator.yml: keine Secrets, nur Leserechte, schreibt nichts ausser seinem Protokoll
+# market-aggregator.yml: einziges Secret FINNHUB_KEY (Finnhub-Vergleich, Axel 24.12.2026), nur Leserechte, schreibt nichts ausser seinem Protokoll
 # (Zaehlwerte, keine Titelnamen, keine Kurse). Harte Obergrenze: timeout-minutes 5.
 # Nur Zeitplan, kein manueller Start. Rueckfall: D26_SCHATTEN 'false' oder Workflow entfernen.
 # Zeiten: 06:07 und 13:07 UTC taeglich (nach dem Nachtlauf; vor US-Handelsbeginn 14:30 UTC).
@@ -26,6 +26,7 @@ jobs:
     env:
       D26_SCHATTEN: 'true'
       D26_SCHATTEN_LAUF: 'tag'
+      FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4

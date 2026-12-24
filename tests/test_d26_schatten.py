@@ -10,6 +10,7 @@ Kein Netz. Geprüft:
     keine Secrets, Cron-Zeichenkette = Cron-Zeile; `aggregate` startet `tools/` nicht.
 """
 import io
+import re
 import json
 import math
 import os
@@ -167,7 +168,7 @@ def test_workflow_job():
     assert job["continue-on-error"] is True
     assert job["permissions"] == {"contents": "read"}
     assert job["env"]["D26_SCHATTEN"] == "true"
-    assert "secrets." not in yaml.safe_dump(job)
+    assert re.findall(r"secrets\.(\w+)", yaml.safe_dump(job)) == ["FINNHUB_KEY"]
     trig = wf.get("on") or wf.get(True)
     cron = trig["schedule"][0]["cron"]
     assert f"github.event.schedule == '{cron}'" in job["if"]
@@ -327,6 +328,80 @@ def test_workflow_tagesmessung():
     assert wf["permissions"] == {"contents": "read"}
     job = wf["jobs"]["d26-schatten-tag"]
     assert job["timeout-minutes"] == 5 and job["continue-on-error"] is True
-    assert job["env"] == {"D26_SCHATTEN": "true", "D26_SCHATTEN_LAUF": "tag"}
-    assert "secrets." not in yaml.safe_dump(wf)
+    assert job["env"]["D26_SCHATTEN"] == "true" and job["env"]["D26_SCHATTEN_LAUF"] == "tag"
+    assert re.findall(r"secrets\.(\w+)", yaml.safe_dump(wf)) == ["FINNHUB_KEY"]
     assert job["steps"][-1]["run"].strip() == "python tools/d26_schatten.py"
+
+
+
+# ── Finnhub-Vergleich ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("a,b,erwartet", [
+    (100.0, 100.0, "bis_0_01_pct"), (100.009, 100.0, "bis_0_01_pct"), (100.05, 100.0, "bis_0_1_pct"),
+    (101.0, 100.0, "ueber_0_1_pct"), (0, 100.0, "unvergleichbar"), (100.0, None, "unvergleichbar"),
+    ("100", 100.0, "unvergleichbar"), (float("nan"), 100.0, "unvergleichbar"),
+])
+def test_abweichung_klasse(a, b, erwartet):
+    assert ds.abweichung_klasse(a, b) == erwartet
+
+
+def test_finnhub_einordnen():
+    q = {"c": 500.0, "t": _ts("2026-12-23T16:00:00"), "pc": 499.0}
+    assert ds.finnhub_einordnen(q, "2026-12-23", 500.0) == (True, "nach_schluss", "bis_0_01_pct")
+    assert ds.finnhub_einordnen({"c": 0, "t": 0}, "2026-12-23", 500.0) == (False, "unbekannt", "unvergleichbar")
+    assert ds.finnhub_einordnen(None, "2026-12-23", 500.0) == (False, "unbekannt", "unvergleichbar")
+    assert ds.finnhub_einordnen("x", "2026-12-23", None) == (False, "unbekannt", "unvergleichbar")
+
+
+def test_finnhub_schluessel_nie_in_ausgabe(monkeypatch, capfd):
+    import requests
+    geheim = "GEHEIMSCHLUESSEL123"
+    gesehen = {}
+
+    class _Antwort:
+        status_code = 200
+        def json(self):
+            return {"c": 500.0, "t": _ts("2026-12-23T16:00:00")}
+
+    def fake_get(url, params=None, timeout=None):
+        gesehen["url"], gesehen["params"] = url, dict(params)
+        print(f"debug {url} {params}")               # würde den Schlüssel zeigen, wenn nicht verworfen
+        if params["symbol"] == "B":
+            raise RuntimeError(f"fehler mit {params['token']}")
+        return _Antwort()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setenv("D26_SCHATTEN", "true")
+    monkeypatch.setenv("FINNHUB_KEY", geheim)
+    monkeypatch.setattr(ds, "_us_tickers", lambda: ["A", "B"])
+    meta = {"regularMarketPrice": 500.0, "regularMarketTime": _ts("2026-12-23T16:00:00")}
+    monkeypatch.setattr(ds, "yf_laden", lambda y, t, s, e: (_df(np.nan, np.nan), meta))
+    assert ds.main() == 0
+    aus = "".join(capfd.readouterr())
+    assert geheim not in aus and "debug" not in aus
+    assert gesehen["url"] == "https://finnhub.io/api/v1/quote" and gesehen["params"]["token"] == geheim
+    erg = json.loads(aus.strip().split("[D26-SCHATTEN] ", 1)[1])
+    assert erg["finnhub_status"] == "aktiv" and erg["finnhub_ohne_antwort"] == 1
+    fb = erg["finnhub_je_kategorie"]["fall_b"]
+    assert fb["preis_ja"] == 2 and fb["preis_nein"] == 1 and fb["bis_0_01_pct"] == 2 and fb["unvergleichbar"] == 1
+
+
+def test_finnhub_ohne_schluessel(monkeypatch, capfd):
+    monkeypatch.setenv("D26_SCHATTEN", "true")
+    monkeypatch.delenv("FINNHUB_KEY", raising=False)
+    monkeypatch.setattr(ds, "_us_tickers", lambda: ["A"])
+    monkeypatch.setattr(ds, "yf_laden", lambda y, t, s, e: (_df(100.0, 100.0), None))
+    assert ds.main() == 0
+    erg = json.loads("".join(capfd.readouterr()).strip().split("[D26-SCHATTEN] ", 1)[1])
+    assert erg["finnhub_status"] == "kein_schluessel" and erg["finnhub_je_kategorie"] is None
+
+
+def test_finnhub_http_fehler(monkeypatch):
+    import requests
+
+    class _A:
+        status_code = 429
+        def json(self):
+            return {}
+    monkeypatch.setattr(requests, "get", lambda *a, **k: _A())
+    assert ds.finnhub_laden("A", "k") is None

@@ -8,6 +8,11 @@ REIN BEOBACHTEND. Erweiterung C1b (Entscheidung Axel 24.12.2026, 07:03): je Tite
   Abruf über yf.Ticker(...).history (dieselbe Funktion, die yf.download intern aufruft; Metadaten
   aus derselben Antwort, keine zusätzliche Anfrage). Ausgabe weiterhin nur Zählwerte.
   Feld "lauf" kennzeichnet den Messzeitpunkt (Umgebungsvariable D26_SCHATTEN_LAUF).
+Erweiterung Finnhub (Entscheidung Axel 24.12.2026, 07:12): Ist FINNHUB_KEY gesetzt, wird je Titel
+  einmal https://finnhub.io/api/v1/quote abgefragt (kostenloser Zugang: c, h, l, o, pc, t). Gezählt
+  wird je Yahoo-Kategorie: Preis c vorhanden, Zeitklasse von t wie oben, und die Abweichung zwischen
+  Finnhub c und dem Yahoo-Metadatenpreis (<=0,01 % / <=0,1 % / >0,1 % / unvergleichbar).
+  Der Schlüssel erscheint nie in der Ausgabe; bei Fehlern wird nur die Fehlerart gezählt.
 Fassung nach Prüfbericht 05: Logger 'yfinance' abgeschaltet und
 Bibliotheksausgaben verworfen (PB05-1); nur echte Zahlen gelten als Kurs, nur None/NaN/pandas.NA
 als fehlend (PB05-2); Feld 'status' ok/abbruch (PB05-H2).
@@ -175,13 +180,52 @@ def meta_einordnen(meta, r_datum):
         return preis, "unbekannt"
 
 
+ABWEICHUNG = ("bis_0_01_pct", "bis_0_1_pct", "ueber_0_1_pct", "unvergleichbar")
+
+
+def abweichung_klasse(a, b):
+    if not (_gueltig(a) and _gueltig(b)):
+        return "unvergleichbar"
+    d = abs(float(a) - float(b)) / float(b) * 100.0
+    if d <= 0.01:
+        return "bis_0_01_pct"
+    if d <= 0.1:
+        return "bis_0_1_pct"
+    return "ueber_0_1_pct"
+
+
+def finnhub_einordnen(q, r_datum, yahoo_meta_preis):
+    """Finnhub-Quote -> (preis_vorhanden, zeitklasse, abweichungsklasse)."""
+    if not isinstance(q, dict):
+        return False, "unbekannt", "unvergleichbar"
+    c = q.get("c")
+    preis, zk = meta_einordnen({"regularMarketPrice": c, "regularMarketTime": q.get("t")}, r_datum)
+    return preis, zk, abweichung_klasse(c, yahoo_meta_preis)
+
+
+def finnhub_laden(sym, key, timeout=ABRUF_TIMEOUT_S):
+    """Eine Anfrage /quote. Rückgabe dict oder None. Keine Ausgabe, keine Fehlertexte (Schlüssel in URL)."""
+    def _eins():
+        import requests
+        r = requests.get("https://finnhub.io/api/v1/quote",
+                         params={"symbol": sym, "token": key}, timeout=timeout)
+        if r.status_code != 200:
+            return None
+        j = r.json()
+        return j if isinstance(j, dict) else None
+    try:
+        return leise(_eins)
+    except Exception:
+        return None
+
+
 def zeitfenster(jetzt=None):
     """Wie fetch_one, Versuch 2y_explicit (market_aggregator.py Z. 7316 f.)."""
     jetzt = jetzt or _dt.now()
     return (jetzt - _td(days=730)).strftime("%Y-%m-%d"), jetzt.strftime("%Y-%m-%d")
 
 
-def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S):
+def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=None):
     """Führt die Abrufe aus. `laden(ticker) -> DataFrame` darf werfen.
     Rückgabe: Ergebnis ohne Tickernamen und ohne Kurse."""
     start = uhr()
@@ -192,6 +236,9 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S):
     daten = {}
     vol = {"ja": 0, "nein": 0, "unbekannt": 0}
     meta_z = {k: {"preis_ja": 0, "preis_nein": 0, **{z: 0 for z in ZEITKLASSEN}} for k in KATEGORIEN}
+    fh_z = {k: {"preis_ja": 0, "preis_nein": 0, **{z: 0 for z in ZEITKLASSEN},
+                **{a: 0 for a in ABWEICHUNG}} for k in KATEGORIEN}
+    fh_fehler = 0
     for t in tickers:
         df, meta = None, None
         if uhr() - start >= grenze_s:
@@ -214,9 +261,25 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S):
         preis, zk = meta_einordnen(meta, d)
         meta_z[kat]["preis_ja" if preis else "preis_nein"] += 1
         meta_z[kat][zk] += 1
+        fh_ref = None
+        if fh_laden is not None:
+            q = None
+            if uhr() - start < grenze_s:
+                try:
+                    q = fh_laden(t)
+                except Exception:
+                    q = None
+            if q is None:
+                fh_fehler += 1
+            ym = meta.get("regularMarketPrice") if isinstance(meta, dict) else None
+            fp, fz, fa = finnhub_einordnen(q, d, ym)
+            fh_z[kat]["preis_ja" if fp else "preis_nein"] += 1
+            fh_z[kat][fz] += 1
+            fh_z[kat][fa] += 1
+            fh_ref = {"preis": fp, "zeit": fz, "abweichung_zu_yahoo_meta": fa}
         if t == REFERENZ:
             ref = {"kategorie": kat, "letztes_datum": d, "volumen_positiv": vp,
-                   "meta_preis": preis, "meta_zeit": zk}
+                   "meta_preis": preis, "meta_zeit": zk, "finnhub": fh_ref}
     return {
         "schema": "d26_schatten/1",
         "stichprobe_n": len([t for t in tickers if t != REFERENZ]),
@@ -226,6 +289,8 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S):
         "referenzsymbol": ref,
         "volumen_letzte_zeile_positiv": vol,
         "metadaten_je_kategorie": meta_z,
+        "finnhub_je_kategorie": fh_z if fh_laden is not None else None,
+        "finnhub_ohne_antwort": fh_fehler if fh_laden is not None else None,
         "dauer_s": round(uhr() - start, 1),
         "hinweis": "Aussage gilt fuer die Stichprobe, nicht fuer das Gesamtuniversum; "
                    "Produktionsbefund (meta.data_integrity) wird hier nicht gelesen.",
@@ -282,7 +347,10 @@ def main():
         stumm_schalten()
         start_s, end_s = zeitfenster()
         tickers = [REFERENZ] + stichprobe(_us_tickers())
-        erg = lauf(tickers, lambda t: yf_laden(yf, t, start_s, end_s))
+        key = os.environ.get("FINNHUB_KEY", "").strip()
+        fh = (lambda t: finnhub_laden(t, key)) if key else None
+        erg = lauf(tickers, lambda t: yf_laden(yf, t, start_s, end_s), fh_laden=fh)
+        erg["finnhub_status"] = "aktiv" if key else "kein_schluessel"
         erg["status"] = "ok"
         erg["lauf"] = os.environ.get("D26_SCHATTEN_LAUF", "nacht")
         erg["gemessen_utc"] = _dt.now(_tz.utc).strftime("%Y-%m-%dT%H:%MZ")

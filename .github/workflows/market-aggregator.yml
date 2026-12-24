@@ -570,8 +570,8 @@ jobs:
   # Schritt C): C1 freigabefähig mit Hinweisen). REIN BEOBACHTEND, eigener Job NACH `aggregate`
   # einschliesslich aller Sicherungs- und Archivschritte. Der Job `aggregate` und
   # market_aggregator.py bleiben unveraendert. Harte Obergrenze: timeout-minutes 5 (GitHub);
-  # continue-on-error: ein Fehler hier laesst den Workflow nicht fehlschlagen. Keine Secrets,
-  # nur Leserechte, schreibt nichts ausser seinem Protokoll (Zaehlwerte, keine Tickernamen).
+  # continue-on-error: ein Fehler hier laesst den Workflow nicht fehlschlagen. Einziges Secret:
+  # FINNHUB_KEY (seit 24.12.2026); nur Leserechte, schreibt nichts ausser seinem Protokoll (Zaehlwerte, keine Tickernamen).
   # Schalter: D26_SCHATTEN unten ('true' = an; Rueckfall: 'false' oder Revert).
   # Die Cron-Zeichenkette in 'if' muss der Cron-Zeile oben entsprechen (wie EOD_RUN_CRON in
   # 'aggregate'; Job-Umgebungen sind in jobs.<id>.if nicht verfuegbar). Test: test_d26_schatten.py.
@@ -585,6 +585,9 @@ jobs:
       contents: read
     env:
       D26_SCHATTEN: 'true'
+      # Finnhub-Vergleich (Axel 24.12.2026, 07:12): einziges Secret dieses Jobs; fehlt es,
+      # laeuft der Schatten ohne Finnhub ("finnhub_status": "kein_schluessel").
+      FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
