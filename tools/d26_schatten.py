@@ -274,9 +274,11 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
                 "antwort_ohne_preis": 0, "antwort_mit_preis": 0}
     for t in tickers:
         df, meta = None, None
+        beobachtet = True
         if uhr() - start >= grenze_s:
             kat = "nicht_auswertbar"
             zaehl["davon_zeitgrenze"] += 1
+            beobachtet = False
         else:
             try:
                 r = laden(t)
@@ -290,14 +292,18 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
         if d:
             daten[d] = daten.get(d, 0) + 1
         vp = volumen_positiv(df)
-        vol["unbekannt" if vp is None else ("ja" if vp else "nein")] += 1
         preis, zk = meta_einordnen(meta, d)
-        meta_z[kat]["preis_ja" if preis else "preis_nein"] += 1
-        meta_z[kat][zk] += 1
+        # PB10-1 (Klassenkorrektur): Nicht gestartete Abrufe gehen in keine Ergebniszähler ein;
+        # sie stehen nur in kategorien.davon_zeitgrenze bzw. finnhub_abrufe.nicht_gestartet_zeitgrenze.
+        if beobachtet:
+            vol["unbekannt" if vp is None else ("ja" if vp else "nein")] += 1
+            meta_z[kat]["preis_ja" if preis else "preis_nein"] += 1
+            meta_z[kat][zk] += 1
         fh_ref = None
         if fh_laden is not None:
             q = None
-            if uhr() - start < grenze_s:
+            fh_gestartet = uhr() - start < grenze_s
+            if fh_gestartet:
                 fh_zaehl["angefragt"] += 1
                 try:
                     q = fh_laden(t)
@@ -311,10 +317,13 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
             fp, fz, fa = finnhub_einordnen(q, d, ym)
             if q is not None:
                 fh_zaehl["antwort_mit_preis" if fp else "antwort_ohne_preis"] += 1
-            fh_z[kat]["preis_ja" if fp else "preis_nein"] += 1
-            fh_z[kat][fz] += 1
-            fh_z[kat][fa] += 1
-            fh_ref = {"preis": fp, "zeit": fz, "abweichung_zu_yahoo_meta": fa}
+            if fh_gestartet:                       # PB10-1: nur tatsächlich gestellte Anfragen
+                fh_z[kat]["preis_ja" if fp else "preis_nein"] += 1
+                fh_z[kat][fz] += 1
+                fh_z[kat][fa] += 1
+                fh_ref = {"preis": fp, "zeit": fz, "abweichung_zu_yahoo_meta": fa}
+            else:
+                fh_ref = {"nicht_gestartet_zeitgrenze": True}
         if t == REFERENZ:
             ref = {"kategorie": kat, "letztes_datum": d, "volumen_positiv": vp,
                    "meta_preis": preis, "meta_zeit": zk, "finnhub": fh_ref}

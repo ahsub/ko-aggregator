@@ -444,6 +444,30 @@ def test_finnhub_zaehler_zeitgrenze_und_unbrauchbar():
     # SPY: Zeit 50 -> angefragt; A: 100 -> angefragt; B: 150 -> beides nicht gestartet
     assert erg["finnhub_abrufe"] == {"angefragt": 2, "nicht_gestartet_zeitgrenze": 1, "ohne_antwort": 0,
                                      "antwort_ohne_preis": 1, "antwort_mit_preis": 1}
+    # PB10-1: B (nicht gestartet) erscheint in keinem kategoriespezifischen Ergebniszähler
+    fz = erg["finnhub_je_kategorie"]
+    summe_preis = sum(v["preis_ja"] + v["preis_nein"] for v in fz.values())
+    summe_zeit = sum(v[z] for v in fz.values() for z in ds.ZEITKLASSEN)
+    summe_abw = sum(v[a] for v in fz.values() for a in ds.ABWEICHUNG)
+    assert summe_preis == summe_zeit == summe_abw == 2                 # nur SPY und A
+    assert fz["nicht_auswertbar"]["preis_nein"] == 0 and fz["nicht_auswertbar"]["unvergleichbar"] == 0
+    assert fz["sauber"]["preis_ja"] == 1 and fz["sauber"]["preis_nein"] == 1
+
+
+def test_yahoo_zeitgrenze_nicht_in_ergebniszaehlern():
+    """Klassenkorrektur zu PB10-1: auch Yahoo-Metadaten und Volumen nur für gestartete Abrufe."""
+    t = {"now": 0.0}
+    def uhr():
+        return t["now"]
+    def laden(x):
+        t["now"] += 70.0
+        return _df(100.0, 100.0), {"regularMarketPrice": 1.0}
+    erg = ds.lauf(["SPY", "A", "B"], laden, uhr=uhr, grenze_s=120.0)
+    assert erg["kategorien"]["davon_zeitgrenze"] == 1
+    mz = erg["metadaten_je_kategorie"]
+    assert sum(v["preis_ja"] + v["preis_nein"] for v in mz.values()) == 2
+    assert mz["nicht_auswertbar"]["preis_nein"] == 0 and mz["nicht_auswertbar"]["unbekannt"] == 0
+    assert sum(erg["volumen_letzte_zeile_positiv"].values()) == 2
 
 
 def test_finnhub_ohne_schluessel(monkeypatch, capfd):
