@@ -236,7 +236,7 @@ def finnhub_einordnen(q, r_datum, yahoo_meta_preis):
 
 
 def finnhub_laden(sym, key, timeout=ABRUF_TIMEOUT_S):
-    """Eine Anfrage /quote. Rückgabe dict oder None. Keine Ausgabe, keine Fehlertexte (Schlüssel in URL)."""
+    """Eine Anfrage /quote. Rückgabe dict oder None. Keine Ausgabe, keine Fehlertexte; Schlüssel nur im Header X-Finnhub-Token, nie in der URL."""
     def _eins():
         import requests
         r = requests.get(FINNHUB_URL, params={"symbol": sym},
