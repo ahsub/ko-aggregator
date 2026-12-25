@@ -597,7 +597,7 @@ def test_ohlc_stimmig():
 
 @pytest.mark.parametrize("schluss,preis,zeit,soll", [
     # positives Ergebnis
-    (690.3800048828125, 690.38, NACH, "cent_gleich"),
+    (690.3800048828125, 690.38, NACH, "bis_0_01_pct"),
     # negatives Ergebnis: Abweichungen dürfen nicht verschwinden
     (690.38, 690.42, NACH, "bis_0_01_pct"), (690.38, 690.80, NACH, "bis_0_1_pct"),
     (690.38, 700.00, NACH, "ueber_0_1_pct"), (690.38, 680.00, NACH, "ueber_0_1_pct"),
@@ -627,7 +627,7 @@ def test_doppelzeile_wird_nicht_verglichen_echte_yfinance_funktion():
     assert dropped is not None and len(df) == 2 and df.iloc[-1]["Close"] == 3.0
     meta = _m(3.0, lastTrade={"Price": 2.0, "Time": dropped.name})
     assert ds.schlusskurs_vergleich(df, meta, 3.0, NACH) == "doppelzeile"
-    assert ds.schlusskurs_vergleich(df, _m(3.0), 3.0, NACH) == "cent_gleich"     # Kontrolle ohne Kennzeichen
+    assert ds.schlusskurs_vergleich(df, _m(3.0), 3.0, NACH) == "bis_0_01_pct"     # Kontrolle ohne Kennzeichen
 
 
 def _chart(close, meta_preis):
@@ -689,14 +689,21 @@ def test_lauf_c1c_jeder_titel_genau_einmal_und_datum_getrennt():
     erg = ds.lauf(["SPY", "A", "B", "C", "D", "E"], laden, fh_laden=lambda x: {"c": 100.0, "t": NACH})
     v = erg["vergleich_mit_schlusskurs"]
     assert v["yahoo_meta"] == {"2026-12-21": {"anderer_tag": 1},
-                               "2026-12-22": {"cent_gleich": 1, "ueber_0_1_pct": 1, "zeile_ohne_schluss": 1},
+                               "2026-12-22": {"bis_0_01_pct": 1, "ueber_0_1_pct": 1, "zeile_ohne_schluss": 1},
                                "ohne_datum": {"keine_antwort": 1, "keine_zeile": 1}}
-    assert v["finnhub"]["2026-12-22"] == {"cent_gleich": 2, "zeile_ohne_schluss": 1}
+    # PB12-3: Finnhub hat für D (Yahoo-Ausnahme) und E (leer) geantwortet; es fehlt nur die Referenz
+    assert v["finnhub"] == {"2026-12-21": {"anderer_tag": 1}, "ohne_datum": {"keine_zeile": 2},
+                            "2026-12-22": {"bis_0_01_pct": 2, "zeile_ohne_schluss": 1}}
+    assert erg["finnhub_abrufe"]["antwort_mit_preis"] == 6 and erg["finnhub_abrufe"]["ohne_antwort"] == 0
+    assert erg["ohne_kurszeile"] == {"nicht_gestartet": 0, "keine_antwort": 1, "keine_zeile": 1}
+    assert erg["schlusskursreferenz"] == {"nutzbar": 3, "zeile_ohne_schluss": 1, "schluss_ungueltig": 0,
+                                          "doppelzeile": 0, "keine_zeile": 2}
+    assert erg["davon_cent_gleich"] == {"yahoo_meta": {"ja": 1, "nein": 1}, "finnhub": {"ja": 2, "nein": 0}}
     assert _summe(v["yahoo_meta"]) == _summe(v["finnhub"]) == erg["gesamt_n"] == 6
     assert sum(erg["feldmuster"].values()) + sum(erg["ohne_kurszeile"].values()) == 6
     for f in erg["kursfelder"].values():
         assert sum(f.values()) == 4
-    assert erg["referenzsymbol"]["vergleich_yahoo_meta"] == "cent_gleich"
+    assert erg["referenzsymbol"]["vergleich_yahoo_meta"] == "bis_0_01_pct"
     text = json.dumps(erg)
     for verboten in ("SPY", '"A"', '"B"', '"C"', '"D"', '"E"', "100.0", "150.0"):
         assert verboten not in text
@@ -711,8 +718,8 @@ def test_lauf_c1c_zeitgrenze_ist_nicht_gestartet():
     erg = ds.lauf(["SPY", "A", "B"], laden, uhr=lambda: t["now"], grenze_s=120.0,
                   fh_laden=lambda x: {"c": 100.0, "t": NACH})
     v = erg["vergleich_mit_schlusskurs"]
-    assert v["yahoo_meta"] == {"2026-12-22": {"cent_gleich": 2}, "ohne_datum": {"nicht_gestartet": 1}}
-    assert v["finnhub"] == {"2026-12-22": {"cent_gleich": 1, "nicht_gestartet": 1},
+    assert v["yahoo_meta"] == {"2026-12-22": {"bis_0_01_pct": 2}, "ohne_datum": {"nicht_gestartet": 1}}
+    assert v["finnhub"] == {"2026-12-22": {"bis_0_01_pct": 1, "nicht_gestartet": 1},
                             "ohne_datum": {"nicht_gestartet": 1}}
     assert erg["ohne_kurszeile"]["nicht_gestartet"] == 1
 
@@ -725,14 +732,15 @@ def test_lauf_c1c_finnhub_ohne_antwort_und_ohne_schluessel():
 
 
 def test_pruefsummen_erkennen_jede_aenderung():
-    a = [("SPY", 100.0, NACH), ("A", 5.25, NACH)]
+    a = [("SPY", 100.0, NACH, "nach_schluss"), ("A", 5.25, NACH, "nach_schluss")]
     p = ds.pruefsummen(a)
     assert p == ds.pruefsummen(list(a)) and p["n_gueltig"] == p["n_gesamt"] == 2
-    preis = ds.pruefsummen([a[0], ("A", 5.26, NACH)])
+    preis = ds.pruefsummen([a[0], ("A", 5.26, NACH, "nach_schluss")])
     assert preis["preise"] != p["preise"] and preis["preise_und_zeiten"] != p["preise_und_zeiten"]
-    zeit = ds.pruefsummen([a[0], ("A", 5.25, NACH + 1)])
+    zeit = ds.pruefsummen([a[0], ("A", 5.25, NACH + 1, "anderer_tag")])
     assert zeit["preise"] == p["preise"] and zeit["preise_und_zeiten"] != p["preise_und_zeiten"]
-    fehlt = ds.pruefsummen([a[0], ("A", None, None)])
+    assert p["n_nach_schluss"] == 2 and zeit["n_nach_schluss"] == 1 and zeit["n_gueltig"] == 2
+    fehlt = ds.pruefsummen([a[0], ("A", None, None, "unbekannt")])
     assert fehlt["n_gueltig"] == 1 and fehlt["preise"] != p["preise"]
 
 
@@ -785,3 +793,85 @@ def test_schlusskurse_tage_und_strukturfehler():
     assert ds.schlusskurse_letzte_tage(_zeile().drop(columns=["Close"])) == {}
     erg = ds.pruefsummen_schlusskurse([("SPY", {"2026-12-21": 1.0, "2026-12-22": 2.0}), ("A", {})])
     assert list(erg) == ["2026-12-21", "2026-12-22"] and erg["2026-12-22"]["n_gueltig"] == 1
+
+
+# ── Prüfbericht 12 ────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("schluss,preis,soll,cent", [
+    (12.34, 12.344, "bis_0_1_pct", True),            # Gegenbeispiel PB12-1: 0,0324 %, gleicher Cent-Wert
+    (1.00, 1.004, "ueber_0_1_pct", True),            # 0,4 %, gleicher Cent-Wert
+    (12.34, 12.34, "bis_0_01_pct", True), (12.34, 12.3412, "bis_0_01_pct", True),
+    (12.34, 12.3413, "bis_0_1_pct", True),           # knapp über 0,01 %
+    (50.00, 50.0049, "bis_0_01_pct", True), (50.00, 50.0051, "bis_0_1_pct", False),   # um 0,005 absolut
+    (700.00, 700.06, "bis_0_01_pct", False), (700.00, 700.08, "bis_0_1_pct", False),  # hoher Kurs
+])
+def test_pb12_1_relative_abweichung_entscheidet(schluss, preis, soll, cent):
+    df = _zeile(Close=schluss, Adj_Close=schluss)
+    assert ds.schlusskurs_vergleich(df, _m(preis), preis, NACH) == soll
+    erg = ds.lauf(["SPY"], lambda x: (df, _m(preis)))
+    assert erg["vergleich_mit_schlusskurs"]["yahoo_meta"] == {"2026-12-22": {soll: 1}}
+    assert erg["davon_cent_gleich"]["yahoo_meta"] == {"ja": int(cent), "nein": int(not cent)}
+
+
+def test_pb12_2_rundung_klein_grenzen():
+    assert ds.rundung_klein(12.34) and ds.rundung_klein(690.3800048828125) and ds.rundung_klein(12.3404)
+    for x in (12.344, 1.004, 12.3406, 0.004, None, np.nan, "12.34", 0):
+        assert not ds.rundung_klein(x)
+
+
+def test_pb12_2_gleiche_summe_und_kleine_rundung_heisst_unter_0_01_prozent():
+    """Rechnerischer Nachweis der Schlussregel über Zufallswerte; Gegenprobe: ohne die Rundungsangabe
+    gibt es gleiche Cent-Summen mit mehr als 0,01 % Abweichung."""
+    import random
+    r, geprueft, verletzt_ohne = random.Random(12), 0, 0
+    for _ in range(40000):
+        c = round(10 ** r.uniform(-0.5, 3.5), 2)
+        a, b = (c + r.uniform(-0.0049, 0.0049) * r.random() ** 2 for _ in range(2))
+        if ds.summe_cent([("A", a)]) != ds.summe_cent([("A", b)]):
+            continue
+        klasse = ds.abweichung_klasse(a, b)
+        verletzt_ohne += klasse != "bis_0_01_pct"
+        if ds.rundung_klein(a) and ds.rundung_klein(b):
+            geprueft += 1
+            assert klasse == "bis_0_01_pct", (a, b)
+    assert geprueft > 10000 and verletzt_ohne > 100
+
+
+def test_pb12_2_nacht_mit_bruchteilen_ist_nicht_verwertbar():
+    erg = ds.lauf(["SPY", "A"], lambda x: (_zeile(Close=np.nan, Adj_Close=np.nan), _m(12.344 if x == "A" else 690.38)))
+    p = erg["pruefsummen"]["yahoo_meta"]
+    assert p["n_gueltig"] == p["n_nach_schluss"] == p["n_gesamt"] == 2 and p["n_rundung_klein"] == 1
+
+
+@pytest.mark.parametrize("fh,soll", [(lambda x: {"c": 100.0, "t": NACH}, "keine_zeile"),
+                                     (lambda x: None, "keine_antwort")])
+def test_pb12_3_yahoo_ausnahme_ueberschreibt_finnhub_nicht(fh, soll):
+    def laden(x):
+        raise RuntimeError("boom")
+    erg = ds.lauf(["SPY"], laden, fh_laden=fh)
+    v = erg["vergleich_mit_schlusskurs"]
+    assert v == {"yahoo_meta": {"ohne_datum": {"keine_antwort": 1}}, "finnhub": {"ohne_datum": {soll: 1}}}
+    beantwortet = int(soll == "keine_zeile")
+    assert erg["finnhub_abrufe"]["antwort_mit_preis"] == beantwortet
+    assert erg["finnhub_abrufe"]["ohne_antwort"] == 1 - beantwortet
+    assert erg["schlusskursreferenz"]["keine_zeile"] == 1
+
+
+def test_pb12_4_doppelzeile_ist_keine_referenz_in_der_pruefsumme():
+    """Alle Schlusskurse gültig, ein Titel mit 'lastTrade': Tag erkennbar unvollständig, Summe weicht ab."""
+    preise = {"SPY": 690.38, "A": 12.34}
+    nacht = ds.lauf(list(preise), lambda x: (_zeile(Close=np.nan, Adj_Close=np.nan), _m(preise[x])))
+    soll = nacht["pruefsummen"]["yahoo_meta"]["preise_cent"]
+
+    def spaeter(doppel):
+        def laden(x):
+            m = _m(preise[x], lastTrade={"Price": 1.0, "Time": None}) if x == doppel else _m(preise[x])
+            return _zeile(Close=preise[x], Adj_Close=preise[x]), m
+        return ds.lauf(list(preise), laden)
+    ohne, mit = spaeter(None), spaeter("A")
+    a, b = ohne["pruefsummen_schlusskurse"], mit["pruefsummen_schlusskurse"]
+    assert a["2026-12-22"]["cent"] == soll and a["2026-12-22"]["n_gueltig"] == 2
+    assert b["2026-12-22"]["cent"] != soll
+    assert (b["2026-12-22"]["n_gueltig"], b["2026-12-22"]["n_doppelzeile"]) == (1, 1)
+    assert a["2026-12-21"] == b["2026-12-21"]                    # frühere Tage bleiben Referenz
+    assert mit["schlusskursreferenz"]["doppelzeile"] == 1

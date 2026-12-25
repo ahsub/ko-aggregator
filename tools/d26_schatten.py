@@ -26,9 +26,10 @@ Erweiterung C1c (Auftrag Axel 25.12.2026, 05:15; reiner Mess- und Validierungssc
     zeigen kann, ob die Werte unverändert sind, ohne Kurse zu veröffentlichen;
   - "pruefsummen_schlusskurse": dieselbe Prüfsumme (auf Cent) über die Schlusskurse der letzten drei
     Handelstage. Gleicht sie der nachts ausgegebenen Summe "preise_cent" einer Quelle, stimmen alle
-    Nachtpreise auf den Cent mit den später gelieferten Schlusskursen überein, auch wenn der spätere
-    Lauf erst nach dem nächsten Handelsbeginn startet. Ungleichheit sagt nicht, wie viele Titel
-    abweichen;
+    Nachtpreise auf Cent gerundet mit den später gelieferten Schlusskursen überein, auch wenn der
+    spätere Lauf erst nach dem nächsten Handelsbeginn startet. Eine Aussage zur Toleranz 0,01 % folgt
+    daraus nur, wenn "n_rundung_klein" auf beiden Seiten alle Titel umfasst (PB12-2). Ungleichheit
+    sagt nicht, wie viele Titel abweichen. Ein Tag mit Doppelzeile zählt nicht als gültig (PB12-4);
   - "zeiten": Abrufbeginn und -ende, früheste und späteste Preiszeit je Quelle.
   Grenzen aus yfinance 1.5.2: fehlendes Volumen wird zu 0 (scrapers/history.py, fillna(0)), daher
   "null_oder_fehlt"; liefert Yahoo zwei Zeilen für denselben Tag, behält yfinance nur die letzte
@@ -259,7 +260,7 @@ PREISFELDER = ("Open", "High", "Low", "Close", "Adj Close")
 FELDZUSTAND = ("gueltig", "fehlt", "ungueltig", "spalte_fehlt")
 VOLUMENZUSTAND = ("positiv", "null_oder_fehlt", "ungueltig", "spalte_fehlt")
 # Vergleich mit dem Schlusskurs: genau ein Ergebnis je Titel und Quelle.
-VERGLICHEN = ("cent_gleich", "bis_0_01_pct", "bis_0_1_pct", "ueber_0_1_pct")
+VERGLICHEN = ("bis_0_01_pct", "bis_0_1_pct", "ueber_0_1_pct")
 NICHT_VERGLICHEN = ("nicht_gestartet", "keine_antwort", "keine_zeile", "zeile_ohne_schluss",
                     "schluss_ungueltig", "doppelzeile", "kein_preis", "zeit_unbekannt",
                     "anderer_tag", "vor_schluss")
@@ -318,9 +319,8 @@ def ohlc_stimmig(df, z):
     return "ja" if (l - tol <= min(o, c) and max(o, c) <= h + tol) else "nein"
 
 
-def schlusskurs_vergleich(df, meta_yahoo, preis, zeit):
-    """Vergleicht einen Preis mit dem Schlusskurs der letzten Zeile. Genau ein Zustand aus
-    VERGLICHEN + NICHT_VERGLICHEN. Reihenfolge: erst die Zeile, dann Preis und Zeitbezug."""
+def referenz_zustand(df, meta_yahoo):
+    """Ob die letzte Kurszeile als Schlusskursreferenz taugt, unabhängig von jeder Vergleichsquelle."""
     z = feldzustaende(df)
     d = gueltiges_datum(_letztes_datum(df))
     if z is None or d is None:
@@ -329,17 +329,27 @@ def schlusskurs_vergleich(df, meta_yahoo, preis, zeit):
         return "zeile_ohne_schluss"
     if z["Close"] != "gueltig":
         return "schluss_ungueltig"
-    if isinstance(meta_yahoo, dict) and meta_yahoo.get("lastTrade") is not None:
-        return "doppelzeile"
+    return "doppelzeile" if hat_doppelzeile(meta_yahoo) else "nutzbar"
+
+
+def schlusskurs_vergleich(df, meta_yahoo, preis, zeit):
+    """Vergleicht einen Preis mit dem Schlusskurs der letzten Zeile. Genau ein Zustand aus
+    VERGLICHEN + NICHT_VERGLICHEN. Reihenfolge: erst die Referenz, dann Preis und Zeitbezug."""
+    rz = referenz_zustand(df, meta_yahoo)
+    if rz != "nutzbar":
+        return rz
+    d = gueltiges_datum(_letztes_datum(df))
     da, zk = meta_einordnen({"regularMarketPrice": preis, "regularMarketTime": zeit}, d)
     if not da:
         return "kein_preis"
     if zk != "nach_schluss":
         return "zeit_unbekannt" if zk == "unbekannt" else zk
-    schluss = float(df.iloc[-1]["Close"])
-    if abs(float(preis) - schluss) < 0.005:
-        return "cent_gleich"
-    return abweichung_klasse(preis, schluss)
+    # PB12-1: allein die relative Abweichung entscheidet; Centgleichheit wird nur zusätzlich gezählt.
+    return abweichung_klasse(preis, df.iloc[-1]["Close"])
+
+
+def auf_cent(x):
+    return f"{float(x):.2f}" if _gueltig(x) else None
 
 
 def _summe(liste):
@@ -349,15 +359,38 @@ def _summe(liste):
 def summe_cent(paare):
     """SHA-256 über [(Titel, Preis auf Cent oder None)] der gesamten Stichprobe. Eine Funktion für
     Preise und Schlusskurse, damit beide Summen vergleichbar sind."""
-    return _summe([[s, f"{float(p):.2f}" if _gueltig(p) else None] for s, p in paare])
+    return _summe([[s, auf_cent(p)] for s, p in paare])
 
 
-def schlusskurse_letzte_tage(df, n=3):
-    """{Datum: Close} der letzten n Zeilen; {} ohne auswertbare Tabelle."""
+# PB12-2: Eine gleiche Cent-Prüfsumme sagt für sich nur "auf Cent gleich". Liegt jeder der beiden Werte
+# höchstens 0,004 % neben seinem gerundeten Cent-Wert, folgt aus gleichem Cent-Wert eine Abweichung
+# unter 0,01 % (0,004 % + 0,004 %, zuzüglich vernachlässigbarer Bezugsgröße).
+RUNDUNG_KLEIN = 0.00004
+
+
+def rundung_klein(x):
+    c = auf_cent(x)
+    return c is not None and float(c) > 0 and abs(float(x) - float(c)) <= RUNDUNG_KLEIN * float(c)
+
+
+DOPPELZEILE = "doppelzeile"          # Platzhalter statt Kurs; _gueltig() ist dafür False
+
+
+def hat_doppelzeile(meta):
+    return isinstance(meta, dict) and meta.get("lastTrade") is not None
+
+
+def schlusskurse_letzte_tage(df, meta=None, n=3):
+    """{Datum: Close} der letzten n Zeilen; {} ohne auswertbare Tabelle. PB12-4: Bei einer Doppelzeile
+    ist die letzte Zeile keine belastbare Referenz; ihr Tag steht dann mit DOPPELZEILE statt Kurs da."""
     if not _zeile_nutzbar(df) or "Close" not in df.columns:
         return {}
     try:
-        return {str(i)[:10]: c for i, c in df["Close"].iloc[-n:].items() if gueltiges_datum(str(i)[:10])}
+        k = {str(i)[:10]: c for i, c in df["Close"].iloc[-n:].items() if gueltiges_datum(str(i)[:10])}
+        letzter = gueltiges_datum(_letztes_datum(df))
+        if hat_doppelzeile(meta) and letzter in k:
+            k[letzter] = DOPPELZEILE
+        return k
     except Exception:
         return {}
 
@@ -367,13 +400,15 @@ def pruefsummen_schlusskurse(je_titel, n=3):
     tage = sorted({d for _, k in je_titel for d in k})[-n:]
     return {d: {"n_gesamt": len(je_titel),
                 "n_gueltig": sum(1 for _, k in je_titel if _gueltig(k.get(d))),
+                "n_doppelzeile": sum(1 for _, k in je_titel if k.get(d) is DOPPELZEILE),
+                "n_rundung_klein": sum(1 for _, k in je_titel if rundung_klein(k.get(d))),
                 "cent": summe_cent([(s, k.get(d)) for s, k in je_titel])} for d in tage}
 
 
 def pruefsummen(werte):
-    """werte: Liste (Titel, Preis, Zeit) in fester Reihenfolge. SHA-256 über die GESAMTE Stichprobe,
+    """werte: Liste (Titel, Preis, Zeit, Zeitklasse zum Datum der Kurszeile) in fester Reihenfolge. SHA-256 über die GESAMTE Stichprobe,
     bewusst nicht je Titel: Eine Summe über einen einzelnen Kurs ließe sich durch Ausprobieren
-    auflösen. Gleichheit zweier Läufe belegt unveränderte Werte nur bei n_gueltig == n_gesamt."""
+    auflösen. Verwertbar nur, wenn n_gueltig, n_nach_schluss und n_rundung_klein gleich n_gesamt sind."""
     def zahl(x):
         return repr(float(x)) if _gueltig(x) else None
 
@@ -381,10 +416,12 @@ def pruefsummen(werte):
         u = _als_utc(t)
         return int(u.timestamp()) if u else None
     return {"n_gesamt": len(werte),
-            "n_gueltig": sum(1 for _, p, t in werte if _gueltig(p) and _als_utc(t) is not None),
-            "preise": _summe([[s, zahl(p)] for s, p, _ in werte]),
-            "preise_cent": summe_cent([(s, p) for s, p, _ in werte]),
-            "preise_und_zeiten": _summe([[s, zahl(p), sek(t)] for s, p, t in werte])}
+            "n_gueltig": sum(1 for _, p, t, _z in werte if _gueltig(p) and _als_utc(t) is not None),
+            "n_nach_schluss": sum(1 for _, p, _t, zk in werte if _gueltig(p) and zk == "nach_schluss"),
+            "n_rundung_klein": sum(1 for _, p, _t, _z in werte if rundung_klein(p)),
+            "preise": _summe([[s, zahl(p)] for s, p, _t, _z in werte]),
+            "preise_cent": summe_cent([(s, p) for s, p, _t, _z in werte]),
+            "preise_und_zeiten": _summe([[s, zahl(p), sek(t)] for s, p, t, _z in werte])}
 
 
 def zeitspanne(zeiten):
@@ -436,12 +473,18 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
     muster, ohlc = {}, {"ja": 0, "nein": 0, "nicht_pruefbar": 0}
     ohne_zeile = {"nicht_gestartet": 0, "keine_antwort": 0, "keine_zeile": 0}
     vergleich = {"yahoo_meta": {}, "finnhub": {}}
+    cent = {q: {"ja": 0, "nein": 0} for q in vergleich}      # nur verglichene Titel, Zusatzangabe
+    referenz = {"nutzbar": 0, "zeile_ohne_schluss": 0, "schluss_ungueltig": 0, "doppelzeile": 0,
+                "keine_zeile": 0}
     werte = {"yahoo_meta": [], "finnhub": []}
     schlusskurse = []
 
-    def zaehle_vergleich(quelle, datum, zustand):
+    def zaehle_vergleich(quelle, datum, zustand, preis, df):
         je_tag = vergleich[quelle].setdefault(datum or "ohne_datum", {})
         je_tag[zustand] = je_tag.get(zustand, 0) + 1
+        if zustand in VERGLICHEN:
+            gleich = auf_cent(preis) == auf_cent(df.iloc[-1]["Close"])
+            cent[quelle]["ja" if gleich else "nein"] += 1
 
     for t in tickers:
         df, meta = None, None
@@ -485,10 +528,14 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
             ohlc[ohlc_stimmig(df, z)] += 1
         mp = meta.get("regularMarketPrice") if isinstance(meta, dict) else None
         mt = meta.get("regularMarketTime") if isinstance(meta, dict) else None
+        # PB12-3: drei getrennte Angaben - Yahoo-Abruf (ohne), Finnhub-Abruf (fh_zaehl) und ob es eine
+        # nutzbare Schlusskursreferenz gibt. Fehlt nur die Referenz, heißt das "keine_zeile".
+        rz = referenz_zustand(df, meta)
+        referenz[rz] += 1
         vy = ohne or schlusskurs_vergleich(df, meta, mp, mt)
-        zaehle_vergleich("yahoo_meta", dg, vy)
-        werte["yahoo_meta"].append((t, mp, mt))
-        schlusskurse.append((t, schlusskurse_letzte_tage(df)))
+        zaehle_vergleich("yahoo_meta", dg, vy, mp, df)
+        werte["yahoo_meta"].append((t, mp, mt, zk))
+        schlusskurse.append((t, schlusskurse_letzte_tage(df, meta)))
         vf = None
         fh_ref = None
         if fh_laden is not None:
@@ -507,10 +554,10 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
             fp, fz, fa = finnhub_einordnen(q, d, mp)
             fc = q.get("c") if isinstance(q, dict) else None
             ft = q.get("t") if isinstance(q, dict) else None
-            vf = ("nicht_gestartet" if not fh_gestartet else ohne or
-                  ("keine_antwort" if q is None else schlusskurs_vergleich(df, meta, fc, ft)))
-            zaehle_vergleich("finnhub", dg, vf)
-            werte["finnhub"].append((t, fc, ft))
+            vf = ("nicht_gestartet" if not fh_gestartet else
+                  "keine_antwort" if q is None else schlusskurs_vergleich(df, meta, fc, ft))
+            zaehle_vergleich("finnhub", dg, vf, fc, df)
+            werte["finnhub"].append((t, fc, ft, fz))
             if q is not None:
                 fh_zaehl["antwort_mit_preis" if fp else "antwort_ohne_preis"] += 1
             if fh_gestartet:                       # PB10-1: nur tatsächlich gestellte Anfragen
@@ -543,6 +590,8 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
         "ohne_kurszeile": ohne_zeile,
         "vergleich_mit_schlusskurs": {q: {k: dict(sorted(v.items()))
                                           for k, v in sorted(vergleich[q].items())} for q in quellen},
+        "schlusskursreferenz": referenz,
+        "davon_cent_gleich": {q: cent[q] for q in quellen},
         "pruefsummen": {q: pruefsummen(werte[q]) for q in quellen},
         "pruefsummen_schlusskurse": pruefsummen_schlusskurse(schlusskurse),
         "preiszeiten_utc": {q: zeitspanne([w[2] for w in werte[q]]) for q in quellen},
