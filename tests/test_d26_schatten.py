@@ -754,3 +754,34 @@ def test_main_c1c_abrufzeit_und_felder(monkeypatch, capfd):
     assert erg["schema"] == "d26_schatten/2" and erg["status"] == "ok"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", erg["abruf_utc"]["beginn"])
     assert erg["abruf_utc"]["beginn"] <= erg["abruf_utc"]["ende"]
+
+
+def _nacht_und_spaeter(spaeter):
+    """Nachtlauf: Zeile ohne Schluss, nur Metadatenpreis. Späterer Lauf: Zeile gefüllt, Metadaten schon
+    vom nächsten Handelstag. Rückgabe: (Summe Nacht, Eintrag des späteren Laufs, Vergleichszustände)."""
+    preise = {"SPY": 690.38, "A": 12.34}
+    nacht = ds.lauf(list(preise), lambda x: (_zeile(Close=np.nan, Adj_Close=np.nan), _m(preise[x])))
+    neu = _ts("2026-12-23T10:00:00")
+    danach = ds.lauf(list(preise), lambda x: (_zeile(Close=spaeter[x], Adj_Close=spaeter[x]), _m(1.0, neu)))
+    return (nacht["pruefsummen"]["yahoo_meta"]["preise_cent"],
+            danach["pruefsummen_schlusskurse"]["2026-12-22"],
+            danach["vergleich_mit_schlusskurs"]["yahoo_meta"])
+
+
+def test_nachtpreis_gegen_spaeteren_schlusskurs_gleich():
+    n, s, v = _nacht_und_spaeter({"SPY": 690.3800048828125, "A": 12.34000015258789})
+    assert n == s["cent"] and s["n_gueltig"] == s["n_gesamt"] == 2
+    assert v == {"2026-12-22": {"anderer_tag": 2}}           # direkter Vergleich wäre hier nicht möglich
+
+
+@pytest.mark.parametrize("spaeter,n_gueltig", [({"SPY": 690.38, "A": 12.35}, 2), ({"SPY": 690.38, "A": np.nan}, 1)])
+def test_nachtpreis_gegen_spaeteren_schlusskurs_ungleich(spaeter, n_gueltig):
+    n, s, _ = _nacht_und_spaeter(spaeter)
+    assert n != s["cent"] and s["n_gueltig"] == n_gueltig
+
+
+def test_schlusskurse_tage_und_strukturfehler():
+    assert ds.schlusskurse_letzte_tage(None) == ds.schlusskurse_letzte_tage(pd.DataFrame()) == {}
+    assert ds.schlusskurse_letzte_tage(_zeile().drop(columns=["Close"])) == {}
+    erg = ds.pruefsummen_schlusskurse([("SPY", {"2026-12-21": 1.0, "2026-12-22": 2.0}), ("A", {})])
+    assert list(erg) == ["2026-12-21", "2026-12-22"] and erg["2026-12-22"]["n_gueltig"] == 1

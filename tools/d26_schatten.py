@@ -24,6 +24,11 @@ Erweiterung C1c (Auftrag Axel 25.12.2026, 05:15; reiner Mess- und Validierungssc
     Handelsschluss DESSELBEN Handelstags liegt; sonst steht der Grund da, warum nicht verglichen wurde;
   - "pruefsummen": SHA-256 über alle Preise (und Zeiten) der Stichprobe, damit ein späterer Lauf
     zeigen kann, ob die Werte unverändert sind, ohne Kurse zu veröffentlichen;
+  - "pruefsummen_schlusskurse": dieselbe Prüfsumme (auf Cent) über die Schlusskurse der letzten drei
+    Handelstage. Gleicht sie der nachts ausgegebenen Summe "preise_cent" einer Quelle, stimmen alle
+    Nachtpreise auf den Cent mit den später gelieferten Schlusskursen überein, auch wenn der spätere
+    Lauf erst nach dem nächsten Handelsbeginn startet. Ungleichheit sagt nicht, wie viele Titel
+    abweichen;
   - "zeiten": Abrufbeginn und -ende, früheste und späteste Preiszeit je Quelle.
   Grenzen aus yfinance 1.5.2: fehlendes Volumen wird zu 0 (scrapers/history.py, fillna(0)), daher
   "null_oder_fehlt"; liefert Yahoo zwei Zeilen für denselben Tag, behält yfinance nur die letzte
@@ -337,6 +342,34 @@ def schlusskurs_vergleich(df, meta_yahoo, preis, zeit):
     return abweichung_klasse(preis, schluss)
 
 
+def _summe(liste):
+    return hashlib.sha256(json.dumps(liste, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def summe_cent(paare):
+    """SHA-256 über [(Titel, Preis auf Cent oder None)] der gesamten Stichprobe. Eine Funktion für
+    Preise und Schlusskurse, damit beide Summen vergleichbar sind."""
+    return _summe([[s, f"{float(p):.2f}" if _gueltig(p) else None] for s, p in paare])
+
+
+def schlusskurse_letzte_tage(df, n=3):
+    """{Datum: Close} der letzten n Zeilen; {} ohne auswertbare Tabelle."""
+    if not _zeile_nutzbar(df) or "Close" not in df.columns:
+        return {}
+    try:
+        return {str(i)[:10]: c for i, c in df["Close"].iloc[-n:].items() if gueltiges_datum(str(i)[:10])}
+    except Exception:
+        return {}
+
+
+def pruefsummen_schlusskurse(je_titel, n=3):
+    """je_titel: Liste (Titel, {Datum: Close}) in derselben Reihenfolge wie bei pruefsummen()."""
+    tage = sorted({d for _, k in je_titel for d in k})[-n:]
+    return {d: {"n_gesamt": len(je_titel),
+                "n_gueltig": sum(1 for _, k in je_titel if _gueltig(k.get(d))),
+                "cent": summe_cent([(s, k.get(d)) for s, k in je_titel])} for d in tage}
+
+
 def pruefsummen(werte):
     """werte: Liste (Titel, Preis, Zeit) in fester Reihenfolge. SHA-256 über die GESAMTE Stichprobe,
     bewusst nicht je Titel: Eine Summe über einen einzelnen Kurs ließe sich durch Ausprobieren
@@ -347,13 +380,11 @@ def pruefsummen(werte):
     def sek(t):
         u = _als_utc(t)
         return int(u.timestamp()) if u else None
-
-    def summe(liste):
-        return hashlib.sha256(json.dumps(liste, separators=(",", ":")).encode("utf-8")).hexdigest()
     return {"n_gesamt": len(werte),
             "n_gueltig": sum(1 for _, p, t in werte if _gueltig(p) and _als_utc(t) is not None),
-            "preise": summe([[s, zahl(p)] for s, p, _ in werte]),
-            "preise_und_zeiten": summe([[s, zahl(p), sek(t)] for s, p, t in werte])}
+            "preise": _summe([[s, zahl(p)] for s, p, _ in werte]),
+            "preise_cent": summe_cent([(s, p) for s, p, _ in werte]),
+            "preise_und_zeiten": _summe([[s, zahl(p), sek(t)] for s, p, t in werte])}
 
 
 def zeitspanne(zeiten):
@@ -406,6 +437,7 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
     ohne_zeile = {"nicht_gestartet": 0, "keine_antwort": 0, "keine_zeile": 0}
     vergleich = {"yahoo_meta": {}, "finnhub": {}}
     werte = {"yahoo_meta": [], "finnhub": []}
+    schlusskurse = []
 
     def zaehle_vergleich(quelle, datum, zustand):
         je_tag = vergleich[quelle].setdefault(datum or "ohne_datum", {})
@@ -456,6 +488,7 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
         vy = ohne or schlusskurs_vergleich(df, meta, mp, mt)
         zaehle_vergleich("yahoo_meta", dg, vy)
         werte["yahoo_meta"].append((t, mp, mt))
+        schlusskurse.append((t, schlusskurse_letzte_tage(df)))
         vf = None
         fh_ref = None
         if fh_laden is not None:
@@ -511,6 +544,7 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
         "vergleich_mit_schlusskurs": {q: {k: dict(sorted(v.items()))
                                           for k, v in sorted(vergleich[q].items())} for q in quellen},
         "pruefsummen": {q: pruefsummen(werte[q]) for q in quellen},
+        "pruefsummen_schlusskurse": pruefsummen_schlusskurse(schlusskurse),
         "preiszeiten_utc": {q: zeitspanne([w[2] for w in werte[q]]) for q in quellen},
         "dauer_s": round(uhr() - start, 1),
         "hinweis": "Aussage gilt fuer die Stichprobe, nicht fuer das Gesamtuniversum; "
