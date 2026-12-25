@@ -15,6 +15,20 @@ Erweiterung Finnhub (Entscheidung Axel 24.12.2026, 07:12): Ist FINNHUB_KEY geset
   Der Schlüssel wird nur im Header X-Finnhub-Token übertragen, nie in der URL (PB08-2); während
   jeder Anfrage ist das gesamte Python-Logging abgeschaltet und stdout/stderr werden verworfen.
   Er steht im Workflow nur dem Schritt zur Verfügung, der dieses Skript startet (PB08-1).
+Erweiterung C1c (Auftrag Axel 25.12.2026, 05:15; reiner Mess- und Validierungsschritt, keine Freigabe
+  von C2): ohne zusätzliche Yahoo- oder Finnhub-Anfrage, nur aus den bereits geladenen Antworten
+  - "kursfelder"/"feldmuster": Open, High, Low, Close, Adj Close, Volume der letzten Zeile je Feld,
+    unabhängig voneinander bewertet;
+  - "vergleich_mit_schlusskurs": Yahoo-Metadatenpreis und Finnhub-Preis je gegen den Schlusskurs der
+    Kurszeile, getrennt nach Handelsdatum der Zeile. Verglichen wird nur, wenn der Preis nach
+    Handelsschluss DESSELBEN Handelstags liegt; sonst steht der Grund da, warum nicht verglichen wurde;
+  - "pruefsummen": SHA-256 über alle Preise (und Zeiten) der Stichprobe, damit ein späterer Lauf
+    zeigen kann, ob die Werte unverändert sind, ohne Kurse zu veröffentlichen;
+  - "zeiten": Abrufbeginn und -ende, früheste und späteste Preiszeit je Quelle.
+  Grenzen aus yfinance 1.5.2: fehlendes Volumen wird zu 0 (scrapers/history.py, fillna(0)), daher
+  "null_oder_fehlt"; liefert Yahoo zwei Zeilen für denselben Tag, behält yfinance nur die letzte
+  (utils.fix_Yahoo_returning_live_separate, Kennzeichen "lastTrade" in den Metadaten). Diese kann vom
+  laufenden Preis stammen und wird deshalb nicht verglichen ("doppelzeile").
 Fassung nach Prüfbericht 05: Logger 'yfinance' abgeschaltet und
 Bibliotheksausgaben verworfen (PB05-1); nur echte Zahlen gelten als Kurs, nur None/NaN/pandas.NA
 als fehlend (PB05-2); Feld 'status' ok/abbruch (PB05-H2).
@@ -43,6 +57,7 @@ der Abgleich erfolgt in der Auswertung. Fehlt sie, gilt der Produktionsbefund al
 nicht als null (Prüfbericht 04, PB04-H1).
 """
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -235,6 +250,119 @@ def finnhub_einordnen(q, r_datum, yahoo_meta_preis):
     return preis, zk, abweichung_klasse(c, yahoo_meta_preis)
 
 
+PREISFELDER = ("Open", "High", "Low", "Close", "Adj Close")
+FELDZUSTAND = ("gueltig", "fehlt", "ungueltig", "spalte_fehlt")
+VOLUMENZUSTAND = ("positiv", "null_oder_fehlt", "ungueltig", "spalte_fehlt")
+# Vergleich mit dem Schlusskurs: genau ein Ergebnis je Titel und Quelle.
+VERGLICHEN = ("cent_gleich", "bis_0_01_pct", "bis_0_1_pct", "ueber_0_1_pct")
+NICHT_VERGLICHEN = ("nicht_gestartet", "keine_antwort", "keine_zeile", "zeile_ohne_schluss",
+                    "schluss_ungueltig", "doppelzeile", "kein_preis", "zeit_unbekannt",
+                    "anderer_tag", "vor_schluss")
+
+
+def _zeile_nutzbar(df):
+    """Tabelle mit mindestens einer Zeile und flachen Spalten."""
+    try:
+        return df is not None and len(df) > 0 and not any(isinstance(c, tuple) for c in df.columns)
+    except Exception:
+        return False
+
+
+def feldzustaende(df):
+    """Je Feld der letzten Zeile ein Zustand, unabhängig von den anderen Feldern.
+    None, wenn keine auswertbare Zeile vorliegt."""
+    if not _zeile_nutzbar(df):
+        return None
+    try:
+        letzte = df.iloc[-1]
+        erg = {}
+        for f in PREISFELDER:
+            if f not in df.columns:
+                erg[f] = "spalte_fehlt"
+            else:
+                x = letzte[f]
+                erg[f] = "gueltig" if _gueltig(x) else ("fehlt" if _fehlt(x) else "ungueltig")
+        if "Volume" not in df.columns:
+            erg["Volume"] = "spalte_fehlt"
+        else:
+            v = letzte["Volume"]
+            if _gueltig(v):
+                erg["Volume"] = "positiv"
+            elif _fehlt(v) or (_ist_zahl(v) and float(v) == 0):
+                erg["Volume"] = "null_oder_fehlt"
+            else:
+                erg["Volume"] = "ungueltig"
+        return erg
+    except Exception:
+        return None
+
+
+def feldmuster(z):
+    """Kompakte Kombination, Reihenfolge O H L C A V: Buchstabe = gültig bzw. positiv,
+    '-' = fehlt (Volumen: 0 oder fehlt), '!' = ungültig, '?' = Spalte fehlt."""
+    zeichen = {"fehlt": "-", "null_oder_fehlt": "-", "ungueltig": "!", "spalte_fehlt": "?"}
+    return "".join(zeichen.get(z[f], b) for f, b in zip(PREISFELDER + ("Volume",), "OHLCAV"))
+
+
+def ohlc_stimmig(df, z):
+    """'ja'/'nein', ob Low <= Open, Close <= High gilt; 'nicht_pruefbar', wenn ein Feld nicht gültig ist."""
+    if z is None or any(z[f] != "gueltig" for f in ("Open", "High", "Low", "Close")):
+        return "nicht_pruefbar"
+    o, h, l, c = (float(df.iloc[-1][f]) for f in ("Open", "High", "Low", "Close"))
+    tol = 1e-6 * h                          # Yahoo liefert float32-gerundete Kurse
+    return "ja" if (l - tol <= min(o, c) and max(o, c) <= h + tol) else "nein"
+
+
+def schlusskurs_vergleich(df, meta_yahoo, preis, zeit):
+    """Vergleicht einen Preis mit dem Schlusskurs der letzten Zeile. Genau ein Zustand aus
+    VERGLICHEN + NICHT_VERGLICHEN. Reihenfolge: erst die Zeile, dann Preis und Zeitbezug."""
+    z = feldzustaende(df)
+    d = gueltiges_datum(_letztes_datum(df))
+    if z is None or d is None:
+        return "keine_zeile"
+    if z["Close"] == "fehlt":
+        return "zeile_ohne_schluss"
+    if z["Close"] != "gueltig":
+        return "schluss_ungueltig"
+    if isinstance(meta_yahoo, dict) and meta_yahoo.get("lastTrade") is not None:
+        return "doppelzeile"
+    da, zk = meta_einordnen({"regularMarketPrice": preis, "regularMarketTime": zeit}, d)
+    if not da:
+        return "kein_preis"
+    if zk != "nach_schluss":
+        return "zeit_unbekannt" if zk == "unbekannt" else zk
+    schluss = float(df.iloc[-1]["Close"])
+    if abs(float(preis) - schluss) < 0.005:
+        return "cent_gleich"
+    return abweichung_klasse(preis, schluss)
+
+
+def pruefsummen(werte):
+    """werte: Liste (Titel, Preis, Zeit) in fester Reihenfolge. SHA-256 über die GESAMTE Stichprobe,
+    bewusst nicht je Titel: Eine Summe über einen einzelnen Kurs ließe sich durch Ausprobieren
+    auflösen. Gleichheit zweier Läufe belegt unveränderte Werte nur bei n_gueltig == n_gesamt."""
+    def zahl(x):
+        return repr(float(x)) if _gueltig(x) else None
+
+    def sek(t):
+        u = _als_utc(t)
+        return int(u.timestamp()) if u else None
+
+    def summe(liste):
+        return hashlib.sha256(json.dumps(liste, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return {"n_gesamt": len(werte),
+            "n_gueltig": sum(1 for _, p, t in werte if _gueltig(p) and _als_utc(t) is not None),
+            "preise": summe([[s, zahl(p)] for s, p, _ in werte]),
+            "preise_und_zeiten": summe([[s, zahl(p), sek(t)] for s, p, t in werte])}
+
+
+def zeitspanne(zeiten):
+    """Früheste und späteste gültige Preiszeit (UTC) über die Stichprobe, ohne Titelbezug."""
+    u = sorted(x for x in (_als_utc(t) for t in zeiten) if x is not None)
+    f = lambda x: x.astimezone(_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"n": len(u), "von": f(u[0]) if u else None, "bis": f(u[-1]) if u else None}
+
+
 def finnhub_laden(sym, key, timeout=ABRUF_TIMEOUT_S):
     """Eine Anfrage /quote. Rückgabe dict oder None. Keine Ausgabe, keine Fehlertexte; Schlüssel nur im Header X-Finnhub-Token, nie in der URL."""
     def _eins():
@@ -272,9 +400,20 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
                 **{a: 0 for a in ABWEICHUNG}} for k in KATEGORIEN}
     fh_zaehl = {"angefragt": 0, "nicht_gestartet_zeitgrenze": 0, "ohne_antwort": 0,
                 "antwort_ohne_preis": 0, "antwort_mit_preis": 0}
+    felder = {f: {z: 0 for z in FELDZUSTAND} for f in PREISFELDER}
+    felder["Volume"] = {z: 0 for z in VOLUMENZUSTAND}
+    muster, ohlc = {}, {"ja": 0, "nein": 0, "nicht_pruefbar": 0}
+    ohne_zeile = {"nicht_gestartet": 0, "keine_antwort": 0, "keine_zeile": 0}
+    vergleich = {"yahoo_meta": {}, "finnhub": {}}
+    werte = {"yahoo_meta": [], "finnhub": []}
+
+    def zaehle_vergleich(quelle, datum, zustand):
+        je_tag = vergleich[quelle].setdefault(datum or "ohne_datum", {})
+        je_tag[zustand] = je_tag.get(zustand, 0) + 1
+
     for t in tickers:
         df, meta = None, None
-        beobachtet = True
+        beobachtet, ausnahme = True, False
         if uhr() - start >= grenze_s:
             kat = "nicht_auswertbar"
             zaehl["davon_zeitgrenze"] += 1
@@ -287,6 +426,7 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
             except Exception:
                 kat = "nicht_auswertbar"
                 zaehl["davon_ausnahme"] += 1
+                ausnahme = True
         zaehl[kat] += 1
         d = _letztes_datum(df)
         if d:
@@ -299,6 +439,24 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
             vol["unbekannt" if vp is None else ("ja" if vp else "nein")] += 1
             meta_z[kat]["preis_ja" if preis else "preis_nein"] += 1
             meta_z[kat][zk] += 1
+        # C1c: Kursfelder und Vergleich; je Titel genau ein Zustand
+        z = feldzustaende(df)
+        dg = gueltiges_datum(d)
+        ohne = "nicht_gestartet" if not beobachtet else ("keine_antwort" if ausnahme else None)
+        if z is None:
+            ohne_zeile[ohne or "keine_zeile"] += 1
+        else:
+            for f, zustand in z.items():
+                felder[f][zustand] += 1
+            m = feldmuster(z)
+            muster[m] = muster.get(m, 0) + 1
+            ohlc[ohlc_stimmig(df, z)] += 1
+        mp = meta.get("regularMarketPrice") if isinstance(meta, dict) else None
+        mt = meta.get("regularMarketTime") if isinstance(meta, dict) else None
+        vy = ohne or schlusskurs_vergleich(df, meta, mp, mt)
+        zaehle_vergleich("yahoo_meta", dg, vy)
+        werte["yahoo_meta"].append((t, mp, mt))
+        vf = None
         fh_ref = None
         if fh_laden is not None:
             q = None
@@ -313,8 +471,13 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
                     fh_zaehl["ohne_antwort"] += 1
             else:
                 fh_zaehl["nicht_gestartet_zeitgrenze"] += 1
-            ym = meta.get("regularMarketPrice") if isinstance(meta, dict) else None
-            fp, fz, fa = finnhub_einordnen(q, d, ym)
+            fp, fz, fa = finnhub_einordnen(q, d, mp)
+            fc = q.get("c") if isinstance(q, dict) else None
+            ft = q.get("t") if isinstance(q, dict) else None
+            vf = ("nicht_gestartet" if not fh_gestartet else ohne or
+                  ("keine_antwort" if q is None else schlusskurs_vergleich(df, meta, fc, ft)))
+            zaehle_vergleich("finnhub", dg, vf)
+            werte["finnhub"].append((t, fc, ft))
             if q is not None:
                 fh_zaehl["antwort_mit_preis" if fp else "antwort_ohne_preis"] += 1
             if fh_gestartet:                       # PB10-1: nur tatsächlich gestellte Anfragen
@@ -326,9 +489,12 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
                 fh_ref = {"nicht_gestartet_zeitgrenze": True}
         if t == REFERENZ:
             ref = {"kategorie": kat, "letztes_datum": d, "volumen_positiv": vp,
-                   "meta_preis": preis, "meta_zeit": zk, "finnhub": fh_ref}
+                   "meta_preis": preis, "meta_zeit": zk, "finnhub": fh_ref,
+                   "feldmuster": feldmuster(z) if z else None,
+                   "vergleich_yahoo_meta": vy, "vergleich_finnhub": vf}
+    quellen = ("yahoo_meta", "finnhub") if fh_laden is not None else ("yahoo_meta",)
     return {
-        "schema": "d26_schatten/1",
+        "schema": "d26_schatten/2",
         "stichprobe_n": len([t for t in tickers if t != REFERENZ]),
         "gesamt_n": len(tickers),
         "kategorien": zaehl,
@@ -338,6 +504,14 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
         "metadaten_je_kategorie": meta_z,
         "finnhub_je_kategorie": fh_z if fh_laden is not None else None,
         "finnhub_abrufe": fh_zaehl if fh_laden is not None else None,
+        "kursfelder": felder,
+        "feldmuster": dict(sorted(muster.items())),
+        "ohlc_stimmig": ohlc,
+        "ohne_kurszeile": ohne_zeile,
+        "vergleich_mit_schlusskurs": {q: {k: dict(sorted(v.items()))
+                                          for k, v in sorted(vergleich[q].items())} for q in quellen},
+        "pruefsummen": {q: pruefsummen(werte[q]) for q in quellen},
+        "preiszeiten_utc": {q: zeitspanne([w[2] for w in werte[q]]) for q in quellen},
         "dauer_s": round(uhr() - start, 1),
         "hinweis": "Aussage gilt fuer die Stichprobe, nicht fuer das Gesamtuniversum; "
                    "Produktionsbefund (meta.data_integrity) wird hier nicht gelesen.",
@@ -402,12 +576,15 @@ def main():
         tickers = [REFERENZ] + stichprobe(_us_tickers())
         key = os.environ.get("FINNHUB_KEY", "").strip()
         fh = (lambda t: finnhub_laden(t, key)) if key else None
+        beginn = _dt.now(_tz.utc)
         erg = lauf(tickers, lambda t: yf_laden(yf, t, start_s, end_s), fh_laden=fh)
         # H08-2: der Status sagt nur, ob ein Schlüssel gesetzt ist; Erfolg zeigt "finnhub_abrufe".
         erg["finnhub_status"] = "schluessel_gesetzt" if key else "kein_schluessel"
         erg["status"] = "ok"
         erg["lauf"] = os.environ.get("D26_SCHATTEN_LAUF", "nacht")
         erg["gemessen_utc"] = _dt.now(_tz.utc).strftime("%Y-%m-%dT%H:%MZ")
+        erg["abruf_utc"] = {"beginn": beginn.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "ende": _dt.now(_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         erg["yfinance"] = getattr(yf, "__version__", None)
         erg["fenster"] = {"start": start_s, "end": end_s}
         print("[D26-SCHATTEN] " + json.dumps(erg, ensure_ascii=False, sort_keys=True))

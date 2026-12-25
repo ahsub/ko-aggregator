@@ -531,3 +531,226 @@ def test_letztes_datum_nat_wird_unbekannt():
     d = ds._letztes_datum(df)
     m = {"regularMarketPrice": 1.0, "regularMarketTime": _ts("2026-12-23T16:30:00")}
     assert ds.meta_einordnen(m, d)[1] == "unbekannt"
+
+
+# ── C1c: Kursfelder und Vergleich mit dem Schlusskurs ─────────────────────────
+# Sollverhalten: Auftrag Axel 25.12.2026, 05:15 (Felder getrennt messen; Vergleich nur für denselben
+# Handelstag; negatives und uneindeutiges Ergebnis müssen sichtbar werden).
+
+NACH = _ts("2026-12-22T16:00:01")
+
+
+def _zeile(**w):
+    """Letzte Zeile (22.12.2026) mit einzeln gesetzten Feldern; Vorzeile vollständig."""
+    df = _df(100.0, 100.0).astype(object)
+    for k, v in w.items():
+        df.iat[-1, df.columns.get_loc(k.replace("_", " "))] = v
+    return df
+
+
+def _m(preis, zeit=NACH, **k):
+    return {"regularMarketPrice": preis, "regularMarketTime": zeit, **k}
+
+
+@pytest.mark.parametrize("feld", ds.PREISFELDER)
+@pytest.mark.parametrize("wert,soll", [(5.0, "gueltig"), (np.nan, "fehlt"), (None, "fehlt"), (pd.NA, "fehlt"),
+                                       (0.0, "ungueltig"), (-1.0, "ungueltig"), (math.inf, "ungueltig"),
+                                       ("5", "ungueltig"), (True, "ungueltig")])
+def test_feld_wird_einzeln_bewertet(feld, wert, soll):
+    z = ds.feldzustaende(_zeile(**{feld.replace(" ", "_"): wert}))
+    assert z[feld] == soll
+    assert all(v in ("gueltig", "positiv") for f, v in z.items() if f != feld)
+
+
+@pytest.mark.parametrize("wert,soll", [(7, "positiv"), (0, "null_oder_fehlt"), (np.nan, "null_oder_fehlt"),
+                                       (-1, "ungueltig"), ("7", "ungueltig")])
+def test_feld_volumen(wert, soll):
+    assert ds.feldzustaende(_zeile(Volume=wert))["Volume"] == soll
+
+
+def test_fehlender_schluss_sagt_nichts_ueber_andere_felder():
+    nur_schluss = _zeile(Close=np.nan, Adj_Close=np.nan)
+    alles = _zeile(Open=np.nan, High=np.nan, Low=np.nan, Close=np.nan, Adj_Close=np.nan)
+    assert ds.einordnen(nur_schluss) == ds.einordnen(alles) == "fall_b"      # bisher nicht unterscheidbar
+    assert ds.feldmuster(ds.feldzustaende(nur_schluss)) == "OHL--V"
+    assert ds.feldmuster(ds.feldzustaende(alles)) == "-----V"
+
+
+def test_feldmuster_spalte_fehlt_und_ungueltig():
+    assert ds.feldmuster(ds.feldzustaende(_zeile(Open=0.0).drop(columns=["Low"]))) == "!H?CAV"
+
+
+@pytest.mark.parametrize("df", [None, pd.DataFrame()])
+def test_feldzustaende_ohne_zeile(df):
+    assert ds.feldzustaende(df) is None
+    assert ds.schlusskurs_vergleich(df, _m(1.0), 1.0, NACH) == "keine_zeile"
+
+
+def test_ohlc_stimmig():
+    def f(o, h, l, c):
+        df = _zeile(Open=o, High=h, Low=l, Close=c)
+        return ds.ohlc_stimmig(df, ds.feldzustaende(df))
+    assert f(10.0, 12.0, 9.0, 11.0) == "ja"
+    assert f(10.0, 10.5, 9.0, 11.0) == "nein" and f(10.0, 12.0, 10.5, 11.0) == "nein"
+    assert f(np.nan, 12.0, 9.0, 11.0) == "nicht_pruefbar"
+
+
+@pytest.mark.parametrize("schluss,preis,zeit,soll", [
+    # positives Ergebnis
+    (690.3800048828125, 690.38, NACH, "cent_gleich"),
+    # negatives Ergebnis: Abweichungen dürfen nicht verschwinden
+    (690.38, 690.42, NACH, "bis_0_01_pct"), (690.38, 690.80, NACH, "bis_0_1_pct"),
+    (690.38, 700.00, NACH, "ueber_0_1_pct"), (690.38, 680.00, NACH, "ueber_0_1_pct"),
+    # uneindeutig: kein Vergleich, mit Grund
+    (np.nan, 690.38, NACH, "zeile_ohne_schluss"), (0.0, 690.38, NACH, "schluss_ungueltig"),
+    (690.38, None, NACH, "kein_preis"), (690.38, 0, NACH, "kein_preis"),
+    (690.38, "690.38", NACH, "kein_preis"),
+    (690.38, 690.38, None, "zeit_unbekannt"),
+    (690.38, 690.38, _ts("2026-12-22T15:59:59"), "vor_schluss"),
+    (690.38, 690.38, _ts("2026-12-23T16:00:01"), "anderer_tag"),    # späterer Handelstag
+    (690.38, 690.38, _ts("2026-12-23T00:00:01"), "anderer_tag"),    # Tageswechsel New York
+    (690.38, 690.38, _ts("2026-12-21T16:00:01"), "anderer_tag"),    # früherer Handelstag
+])
+def test_schlusskurs_vergleich(schluss, preis, zeit, soll):
+    df = _zeile(Close=schluss, Adj_Close=schluss)
+    erg = ds.schlusskurs_vergleich(df, _m(preis, zeit), preis, zeit)
+    assert erg == soll and erg in ds.VERGLICHEN + ds.NICHT_VERGLICHEN
+
+
+def test_doppelzeile_wird_nicht_verglichen_echte_yfinance_funktion():
+    """Zwei Yahoo-Zeilen für denselben Tag: yfinance behält nur die letzte und setzt 'lastTrade'."""
+    from yfinance import utils
+    idx = pd.DatetimeIndex(["2026-12-21 09:30", "2026-12-22 09:30", "2026-12-22 16:00:01"], tz="America/New_York")
+    q = pd.DataFrame({c: [1.0, 2.0, 3.0] for c in ("Open", "High", "Low", "Close", "Adj Close")}, index=idx)
+    q["Volume"] = [1, 1, 1]
+    df, dropped = utils.fix_Yahoo_returning_live_separate(q, "1d", "America/New_York", False)
+    assert dropped is not None and len(df) == 2 and df.iloc[-1]["Close"] == 3.0
+    meta = _m(3.0, lastTrade={"Price": 2.0, "Time": dropped.name})
+    assert ds.schlusskurs_vergleich(df, meta, 3.0, NACH) == "doppelzeile"
+    assert ds.schlusskurs_vergleich(df, _m(3.0), 3.0, NACH) == "cent_gleich"     # Kontrolle ohne Kennzeichen
+
+
+def _chart(close, meta_preis):
+    t = [_ts("2026-12-21T09:30:00"), _ts("2026-12-22T09:30:00")]
+    return {"chart": {"error": None, "result": [{
+        "meta": {"currency": "USD", "instrumentType": "EQUITY", "exchangeTimezoneName": "America/New_York",
+                 "regularMarketPrice": meta_preis, "regularMarketTime": NACH, "priceHint": 2,
+                 "validRanges": ["1d"]},
+        "timestamp": t,
+        "indicators": {"quote": [{"open": [1.0, None], "high": [1.0, None], "low": [1.0, None],
+                                  "close": [1.0, close], "volume": [10, 20]}],
+                       "adjclose": [{"adjclose": [1.0, close]}]}}]}}
+
+
+@pytest.mark.parametrize("close,muster,soll", [(None, "-----V", "zeile_ohne_schluss"),
+                                               (55.0, "---CAV", "ueber_0_1_pct")])
+def test_echte_yfinance_strecke_fuellt_nicht_aus_metadaten(monkeypatch, close, muster, soll):
+    """Kein Zirkelschluss in yfinance 1.5.2: Weder ein fehlender noch ein abweichender Schlusskurs wird
+    durch regularMarketPrice ersetzt. Echte Strecke Ticker.history mit nachgebildeter Antwort, kein Netz.
+    Zugleich Nachweis: genau eine Yahoo-Anfrage je Titel."""
+    import yfinance as yf
+    import yfinance.base as yfb
+    from yfinance.data import YfData
+    anfragen = []
+
+    class _A:
+        text = ""
+        def json(self):
+            return _chart(close, 77.0)
+
+    def get(self, url=None, params=None, timeout=None, **k):
+        anfragen.append(url)
+        return _A()
+    monkeypatch.setattr(yfb.TickerBase, "_get_ticker_tz", lambda self, timeout: "America/New_York")
+    monkeypatch.setattr(YfData, "get", get)
+    monkeypatch.setattr(YfData, "cache_get", get)
+    df, meta = ds.yf_laden(yf, "ZZQX", "2024-12-23", "2026-12-23")
+    assert len(anfragen) == 1
+    assert ds._letztes_datum(df) == "2026-12-22" and meta["regularMarketPrice"] == 77.0
+    assert ds.feldmuster(ds.feldzustaende(df)) == muster
+    assert ds.schlusskurs_vergleich(df, meta, 77.0, NACH) == soll
+
+
+def _summe(v):
+    return sum(sum(x.values()) for x in v.values())
+
+
+def test_lauf_c1c_jeder_titel_genau_einmal_und_datum_getrennt():
+    """Gemischte Stichprobe: gleich, abweichend, ohne Schluss, ältere letzte Zeile, Ausnahme, leer."""
+    alt = _zeile().iloc[:1]                                     # letzte Zeile 21.12.
+    daten = {"SPY": (_zeile(), _m(100.0)), "A": (_zeile(), _m(150.0)),
+             "B": (_zeile(Close=np.nan, Adj_Close=np.nan), _m(100.0)), "C": (alt, _m(1.0)),
+             "E": (pd.DataFrame(), None)}
+
+    def laden(x):
+        if x == "D":
+            raise RuntimeError("boom")
+        return daten[x]
+    erg = ds.lauf(["SPY", "A", "B", "C", "D", "E"], laden, fh_laden=lambda x: {"c": 100.0, "t": NACH})
+    v = erg["vergleich_mit_schlusskurs"]
+    assert v["yahoo_meta"] == {"2026-12-21": {"anderer_tag": 1},
+                               "2026-12-22": {"cent_gleich": 1, "ueber_0_1_pct": 1, "zeile_ohne_schluss": 1},
+                               "ohne_datum": {"keine_antwort": 1, "keine_zeile": 1}}
+    assert v["finnhub"]["2026-12-22"] == {"cent_gleich": 2, "zeile_ohne_schluss": 1}
+    assert _summe(v["yahoo_meta"]) == _summe(v["finnhub"]) == erg["gesamt_n"] == 6
+    assert sum(erg["feldmuster"].values()) + sum(erg["ohne_kurszeile"].values()) == 6
+    for f in erg["kursfelder"].values():
+        assert sum(f.values()) == 4
+    assert erg["referenzsymbol"]["vergleich_yahoo_meta"] == "cent_gleich"
+    text = json.dumps(erg)
+    for verboten in ("SPY", '"A"', '"B"', '"C"', '"D"', '"E"', "100.0", "150"):
+        assert verboten not in text
+
+
+def test_lauf_c1c_zeitgrenze_ist_nicht_gestartet():
+    t = {"now": 0.0}
+
+    def laden(x):
+        t["now"] += 70.0
+        return _zeile(), _m(100.0)
+    erg = ds.lauf(["SPY", "A", "B"], laden, uhr=lambda: t["now"], grenze_s=120.0,
+                  fh_laden=lambda x: {"c": 100.0, "t": NACH})
+    v = erg["vergleich_mit_schlusskurs"]
+    assert v["yahoo_meta"] == {"2026-12-22": {"cent_gleich": 2}, "ohne_datum": {"nicht_gestartet": 1}}
+    assert v["finnhub"] == {"2026-12-22": {"cent_gleich": 1, "nicht_gestartet": 1},
+                            "ohne_datum": {"nicht_gestartet": 1}}
+    assert erg["ohne_kurszeile"]["nicht_gestartet"] == 1
+
+
+def test_lauf_c1c_finnhub_ohne_antwort_und_ohne_schluessel():
+    erg = ds.lauf(["SPY"], lambda x: (_zeile(), _m(100.0)), fh_laden=lambda x: None)
+    assert erg["vergleich_mit_schlusskurs"]["finnhub"] == {"2026-12-22": {"keine_antwort": 1}}
+    ohne = ds.lauf(["SPY"], lambda x: (_zeile(), _m(100.0)))
+    assert set(ohne["pruefsummen"]) == set(ohne["vergleich_mit_schlusskurs"]) == {"yahoo_meta"}
+
+
+def test_pruefsummen_erkennen_jede_aenderung():
+    a = [("SPY", 100.0, NACH), ("A", 5.25, NACH)]
+    p = ds.pruefsummen(a)
+    assert p == ds.pruefsummen(list(a)) and p["n_gueltig"] == p["n_gesamt"] == 2
+    preis = ds.pruefsummen([a[0], ("A", 5.26, NACH)])
+    assert preis["preise"] != p["preise"] and preis["preise_und_zeiten"] != p["preise_und_zeiten"]
+    zeit = ds.pruefsummen([a[0], ("A", 5.25, NACH + 1)])
+    assert zeit["preise"] == p["preise"] and zeit["preise_und_zeiten"] != p["preise_und_zeiten"]
+    fehlt = ds.pruefsummen([a[0], ("A", None, None)])
+    assert fehlt["n_gueltig"] == 1 and fehlt["preise"] != p["preise"]
+
+
+def test_zeitspanne():
+    from datetime import datetime, timezone
+    assert ds.zeitspanne([None, "x"]) == {"n": 0, "von": None, "bis": None}
+    z = ds.zeitspanne([datetime(2026, 12, 24, 18, 0, 2, tzinfo=timezone.utc), None,
+                       int(datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp())])
+    assert z == {"n": 2, "von": "2026-12-24T18:00:00Z", "bis": "2026-12-24T18:00:02Z"}
+
+
+def test_main_c1c_abrufzeit_und_felder(monkeypatch, capfd):
+    monkeypatch.setenv("D26_SCHATTEN", "true")
+    monkeypatch.delenv("FINNHUB_KEY", raising=False)
+    monkeypatch.setattr(ds, "_us_tickers", lambda: ["A"])
+    monkeypatch.setattr(ds, "yf_laden", lambda y, t, s, e: (_zeile(), _m(100.0)))
+    assert ds.main() == 0
+    erg = json.loads("".join(capfd.readouterr()).strip().split("[D26-SCHATTEN] ", 1)[1])
+    assert erg["schema"] == "d26_schatten/2" and erg["status"] == "ok"
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", erg["abruf_utc"]["beginn"])
+    assert erg["abruf_utc"]["beginn"] <= erg["abruf_utc"]["ende"]
