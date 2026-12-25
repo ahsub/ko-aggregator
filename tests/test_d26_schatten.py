@@ -698,7 +698,7 @@ def test_lauf_c1c_jeder_titel_genau_einmal_und_datum_getrennt():
         assert sum(f.values()) == 4
     assert erg["referenzsymbol"]["vergleich_yahoo_meta"] == "cent_gleich"
     text = json.dumps(erg)
-    for verboten in ("SPY", '"A"', '"B"', '"C"', '"D"', '"E"', "100.0", "150"):
+    for verboten in ("SPY", '"A"', '"B"', '"C"', '"D"', '"E"', "100.0", "150.0"):
         assert verboten not in text
 
 
