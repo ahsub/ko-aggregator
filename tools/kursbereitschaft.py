@@ -68,19 +68,31 @@ def frist(start, r):
     return min(fest, start + timedelta(seconds=MAX_WARTEN_S))
 
 
-def vollstaendig(df, r):
-    return ds.einordnen(df) == "sauber" and ds._letztes_datum(df) == r
+def meta_lesbar(meta):
+    """yf_laden liefert None, wenn die Metadaten fehlen, leer sind oder der Zugriff scheitert."""
+    return isinstance(meta, dict) and bool(meta)
+
+
+def vollstaendig(df, meta, r):
+    """Doppelzeile (yfinance-Kennzeichen `lastTrade`): Die letzte Zeile kann vom laufenden Preis stammen
+    und zählt nicht als Schlusskurs, wie in d26_schatten.schlusskurs_status (KB03-1). Ohne lesbare
+    Metadaten ist das nicht prüfbar; der Titel gilt dann als unvollständig (KB04-1)."""
+    return (ds.einordnen(df) == "sauber" and ds._letztes_datum(df) == r
+            and meta_lesbar(meta) and not ds.hat_doppelzeile(meta))
 
 
 def messen(titel, laden, r, jetzt, uhr=time.monotonic):
     """Eine Runde. Ausnahmen und nicht mehr gestartete Abrufe zählen als unvollständig."""
     start_s, end_s = ds.zeitfenster(jetzt)
-    t0, ref_ok, fehlt, ausnahmen = uhr(), False, 0, 0
+    t0, ref_ok, fehlt, ausnahmen, doppel, unlesbar = uhr(), False, 0, 0, 0, 0
     for t in titel:
         ok = False
         if uhr() - t0 <= RUNDENGRENZE_S:
             try:
-                ok = vollstaendig(laden(t, start_s, end_s), r)
+                df, meta = laden(t, start_s, end_s)
+                doppel += ds.hat_doppelzeile(meta)
+                unlesbar += not meta_lesbar(meta)
+                ok = vollstaendig(df, meta, r)
             except Exception:
                 ausnahmen += 1
         if t == ds.REFERENZ:
@@ -88,7 +100,7 @@ def messen(titel, laden, r, jetzt, uhr=time.monotonic):
         elif not ok:
             fehlt += 1
     return {"referenz_ok": ref_ok, "stichprobe": len(titel) - 1, "unvollstaendig": fehlt,
-            "ausnahmen": ausnahmen,
+            "ausnahmen": ausnahmen, "doppelzeilen": doppel, "meta_unlesbar": unlesbar,
             "bereit": bool(ref_ok and len(titel) - 1 >= STICHPROBE_N and fehlt <= ERLAUBT_UNVOLLSTAENDIG)}
 
 
@@ -102,7 +114,8 @@ def warten(titel, laden, jetzt_fn, schlafen, ausgabe=print):
         jetzt = jetzt_fn()
         m = messen(titel, laden, r, jetzt)
         ausgabe("[KURSBEREITSCHAFT] " + json.dumps(
-            {"runde": runde, "utc": jetzt.strftime("%Y-%m-%dT%H:%MZ"), "r": r, **m}, sort_keys=True))
+            {"runde": runde, "utc": jetzt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "utc_ende": jetzt_fn().strftime("%Y-%m-%dT%H:%M:%SZ"), "r": r, **m}, sort_keys=True))
         if m["bereit"]:
             return "bereit", runde
         if jetzt_fn() + timedelta(seconds=ABSTAND_S) > ende:
@@ -119,7 +132,7 @@ def main():
             import yfinance as yf
             ds.stumm_schalten()
             titel = [ds.REFERENZ] + ds.stichprobe(us_universum(), STICHPROBE_N)
-            status, _ = warten(titel, lambda t, a, e: ds.yf_laden(yf, t, a, e)[0],
+            status, _ = warten(titel, lambda t, a, e: ds.yf_laden(yf, t, a, e),
                                lambda: datetime.now(timezone.utc), time.sleep)
     except Exception as e:
         print("[KURSBEREITSCHAFT] " + json.dumps({"fehlerart": type(e).__name__}))
