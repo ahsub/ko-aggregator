@@ -106,7 +106,7 @@ def test_alte_zeile_ist_nicht_bereit():
     assert not kb.messen(TITEL, lambda *a: df("2026-12-28"), "2026-12-29", utc("2026-12-30T02:31"))["bereit"]
 
 
-@pytest.mark.parametrize("fehlend,bereit", [((), True), (("T00",), True), (("T00", "T01"), False), (("SPY",), False)])
+@pytest.mark.parametrize("fehlend,bereit", [((), True), (("T00",), True), (("T00", "T01"), True), (("T00", "T01", "T02"), False), (("SPY",), False)])
 def test_schwelle(fehlend, bereit):
     m = kb.messen(TITEL, lambda t, a, e: df("2026-12-29", *((NAN, NAN) if t in fehlend else ())), "2026-12-29", utc("2026-12-30T03:00"))
     assert m["bereit"] is bereit
@@ -148,3 +148,15 @@ def test_stichprobe_aus_gesamtem_us_universum():
     s = kb.ds.stichprobe(u, kb.STICHPROBE_N)
     assert len(set(u)) > 500 and len(set(s)) == 40 and "SPY" not in s
     assert not any(t.endswith("-USD") or "." in t for t in s)
+
+
+def test_adj_close_fehlt_ist_d26():
+    """KB01-2: Close vorhanden, Adj Close fehlt. Der Aggregator (auto_adjust=True) sieht dann keinen Schlusskurs."""
+    from yfinance import utils
+    roh = pd.DataFrame({"Open": [9.0, 10.0], "High": [9.0, 10.0], "Low": [9.0, 10.0], "Close": [9.0, 10.0],
+                        "Adj Close": [9.0, NAN], "Volume": [1, 1]}, index=pd.to_datetime(["2026-12-28", "2026-12-29"]))
+    assert not kb.vollstaendig(roh, "2026-12-29")
+    assert pd.isna(utils.auto_adjust(roh.copy())["Close"].iloc[-1])
+    roh["Adj Close"] = [9.0, 10.0]
+    assert kb.vollstaendig(roh, "2026-12-29")
+    assert utils.auto_adjust(roh.copy())["Close"].iloc[-1] == 10.0
