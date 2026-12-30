@@ -1,0 +1,150 @@
+"""Kursbereitschaft (#144, Entwurf): ohne Netz, mit nachgebildeter Uhr."""
+import ast
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+
+import pandas as pd
+import pytest
+
+W = os.path.join(os.path.dirname(__file__), "..")
+sys.path.insert(0, os.path.join(W, "tools"))
+import kursbereitschaft as kb  # noqa: E402
+
+NAN = float("nan")
+TITEL = ["SPY"] + [f"T{i:02d}" for i in range(40)]
+
+
+def utc(s):
+    return datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
+
+
+def df(tag, close=10.0, adj=10.0):
+    return pd.DataFrame({"Close": [9.0, close], "Adj Close": [9.0, adj], "Volume": [1, 1]},
+                        index=pd.to_datetime(["2026-01-02", tag]))
+
+
+class Uhr:
+    def __init__(self, s):
+        self.t, self.pausen = utc(s), 0
+
+    def __call__(self):
+        return self.t
+
+    def schlafen(self, s):
+        self.pausen += 1
+        self.t += timedelta(seconds=s)
+
+
+def lade_ab(uhr, voll_ab, r, dauerhaft=(), ):
+    def laden(t, a, e):
+        if t in dauerhaft or uhr.t < utc(voll_ab):
+            return df(r, NAN, NAN)
+        return df(r)
+    return laden
+
+
+def _aus_aggregator(name):
+    quelle = open(os.path.join(W, "market_aggregator.py"), encoding="utf-8").read()
+    for k in ast.parse(quelle).body:
+        if isinstance(k, ast.Assign) and getattr(k.targets[0], "id", None) == name:
+            return ast.literal_eval(k.value.args[0] if isinstance(k.value, ast.Call) else k.value)
+    raise AssertionError(name)
+
+
+def test_kalender_gleich_aggregator_und_waechter():
+    assert kb.FEIERTAGE == frozenset(_aus_aggregator("NYSE_HOLIDAYS"))
+    assert kb.SCHLUSSGRENZE_UTC == _aus_aggregator("NYSE_SESSION_CUTOFF_UTC")
+    js = open(os.path.join(W, "workers", "ko-watchdog", "ko-watchdog.js"), encoding="utf-8").read()
+    block = js.split("const US_HOLIDAYS = [")[1].split("]")[0]
+    assert kb.FEIERTAGE == frozenset(re.findall(r"\d{4}-\d{2}-\d{2}", block))
+
+
+@pytest.mark.parametrize("jetzt,r", [
+    ("2026-12-30T02:30", "2026-12-29"), ("2026-12-29T22:00", "2026-12-29"),
+    ("2026-12-29T21:29", "2026-12-28"), ("2027-01-02T02:00", "2026-12-31"),
+    ("2027-01-04T03:00", "2026-12-31"), ("2027-01-05T03:00", "2027-01-04"),
+    ("2026-12-26T02:15", "2026-12-24")])
+def test_referenztag(jetzt, r):
+    assert kb.referenztag(utc(jetzt)) == r
+
+
+def test_wartet_bis_kurse_da_sind():
+    u = Uhr("2026-12-30T02:31")
+    s, n = kb.warten(TITEL, lade_ab(u, "2026-12-30T02:43", "2026-12-29"), u, u.schlafen, lambda x: None)
+    assert (s, n, u.t) == ("bereit", 2, utc("2026-12-30T02:46"))
+
+
+def test_sofort_bereit_ohne_pause():
+    u = Uhr("2026-12-29T04:09")
+    assert kb.warten(TITEL, lade_ab(u, "2026-01-01T00:00", "2026-12-28"), u, u.schlafen, lambda x: None) == ("bereit", 1)
+    assert u.pausen == 0
+
+
+def test_frist_wie_15_12():
+    u = Uhr("2026-12-16T04:15")
+    s, _ = kb.warten(TITEL, lade_ab(u, "2026-12-16T18:00", "2026-12-15"), u, u.schlafen, lambda x: None)
+    assert s == "frist" and utc("2026-12-16T08:30") < u.t <= utc("2026-12-16T09:00")
+
+
+def test_hoechstdauer_bei_fruehem_start():
+    u = Uhr("2026-12-15T22:05")
+    s, _ = kb.warten(TITEL, lade_ab(u, "2026-12-16T18:00", "2026-12-15"), u, u.schlafen, lambda x: None)
+    assert s == "frist" and u.t <= utc("2026-12-16T03:25")
+
+
+@pytest.mark.parametrize("start", ["2026-12-16T09:43", "2026-12-16T12:59", "2026-12-19T14:00"])
+def test_spaeter_start_misst_einmal(start):
+    u = Uhr(start)
+    s, n = kb.warten(TITEL, lambda *a: None, u, u.schlafen, lambda x: None)
+    assert (s, n, u.pausen) == ("frist", 1, 0)
+
+
+def test_alte_zeile_ist_nicht_bereit():
+    """Vollständige Zeile vom Vortag darf nicht als bereit gelten."""
+    assert not kb.messen(TITEL, lambda *a: df("2026-12-28"), "2026-12-29", utc("2026-12-30T02:31"))["bereit"]
+
+
+@pytest.mark.parametrize("fehlend,bereit", [((), True), (("T00",), True), (("T00", "T01"), False), (("SPY",), False)])
+def test_schwelle(fehlend, bereit):
+    m = kb.messen(TITEL, lambda t, a, e: df("2026-12-29", *((NAN, NAN) if t in fehlend else ())), "2026-12-29", utc("2026-12-30T03:00"))
+    assert m["bereit"] is bereit
+
+
+def test_ausnahmen_und_zu_kleine_stichprobe():
+    def wirft(*a):
+        raise RuntimeError("SPY geheim")
+    m = kb.messen(TITEL, wirft, "2026-12-29", utc("2026-12-30T03:00"))
+    assert not m["bereit"] and m["ausnahmen"] == 41
+    assert not kb.messen(TITEL[:10], lambda *a: df("2026-12-29"), "2026-12-29", utc("2026-12-30T03:00"))["bereit"]
+
+
+def test_rundengrenze():
+    z = iter(range(0, 100000, 100))
+    m = kb.messen(TITEL, lambda *a: df("2026-12-29"), "2026-12-29", utc("2026-12-30T03:00"), uhr=lambda: next(z))
+    assert not m["bereit"]
+
+
+def test_protokoll_ohne_titel_und_kurse():
+    aus, u = [], Uhr("2026-12-30T03:00")
+    kb.warten(TITEL, lambda *a: df("2026-12-29", 123.45, 123.45), u, u.schlafen, aus.append)
+    text = "".join(aus)
+    assert "SPY" not in text and "T00" not in text and "123.45" not in text
+
+
+@pytest.mark.parametrize("schalter,erwartet", [("", "aus"), ("true", "fehler")])
+def test_main_immer_exit_0(monkeypatch, tmp_path, schalter, erwartet):
+    out = tmp_path / "o"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setenv("KURSBEREITSCHAFT", schalter)
+    monkeypatch.setattr(kb, "us_universum", lambda: 1 / 0)
+    assert kb.main() == 0
+    assert out.read_text() == f"status={erwartet}\n"
+
+
+def test_stichprobe_aus_gesamtem_us_universum():
+    u = kb.us_universum()
+    s = kb.ds.stichprobe(u, kb.STICHPROBE_N)
+    assert len(set(u)) > 500 and len(set(s)) == 40 and "SPY" not in s
+    assert not any(t.endswith("-USD") or "." in t for t in s)
