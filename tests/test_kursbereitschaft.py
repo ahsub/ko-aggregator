@@ -40,8 +40,8 @@ class Uhr:
 def lade_ab(uhr, voll_ab, r, dauerhaft=(), ):
     def laden(t, a, e):
         if t in dauerhaft or uhr.t < utc(voll_ab):
-            return df(r, NAN, NAN)
-        return df(r)
+            return df(r, NAN, NAN), {}
+        return df(r), {}
     return laden
 
 
@@ -101,18 +101,18 @@ def test_hoechstdauer_bei_fruehem_start():
 def test_spaeter_start_misst_einmal(start):
     """Kein Warten, also Verhalten wie ohne den Job."""
     u = Uhr(start)
-    s, n = kb.warten(TITEL, lambda *a: None, u, u.schlafen, lambda x: None)
+    s, n = kb.warten(TITEL, lambda *a: (None, None), u, u.schlafen, lambda x: None)
     assert (s, n, u.pausen) == ("frist", 1, 0)
 
 
 def test_alte_zeile_ist_nicht_bereit():
     """Vollständige Zeile vom Vortag darf nicht als bereit gelten."""
-    assert not kb.messen(TITEL, lambda *a: df("2026-12-28"), "2026-12-29", utc("2026-12-30T02:31"))["bereit"]
+    assert not kb.messen(TITEL, lambda *a: (df("2026-12-28"), {}), "2026-12-29", utc("2026-12-30T02:31"))["bereit"]
 
 
 @pytest.mark.parametrize("fehlend,bereit", [((), True), (("T00",), True), (("T00", "T01"), True), (("T00", "T01", "T02"), False), (("SPY",), False)])
 def test_schwelle(fehlend, bereit):
-    m = kb.messen(TITEL, lambda t, a, e: df("2026-12-29", *((NAN, NAN) if t in fehlend else ())), "2026-12-29", utc("2026-12-30T03:00"))
+    m = kb.messen(TITEL, lambda t, a, e: (df("2026-12-29", *((NAN, NAN) if t in fehlend else ())), {}), "2026-12-29", utc("2026-12-30T03:00"))
     assert m["bereit"] is bereit
 
 
@@ -121,18 +121,18 @@ def test_ausnahmen_und_zu_kleine_stichprobe():
         raise RuntimeError("SPY geheim")
     m = kb.messen(TITEL, wirft, "2026-12-29", utc("2026-12-30T03:00"))
     assert not m["bereit"] and m["ausnahmen"] == 41
-    assert not kb.messen(TITEL[:10], lambda *a: df("2026-12-29"), "2026-12-29", utc("2026-12-30T03:00"))["bereit"]
+    assert not kb.messen(TITEL[:10], lambda *a: (df("2026-12-29"), {}), "2026-12-29", utc("2026-12-30T03:00"))["bereit"]
 
 
 def test_rundengrenze():
     z = iter(range(0, 100000, 100))
-    m = kb.messen(TITEL, lambda *a: df("2026-12-29"), "2026-12-29", utc("2026-12-30T03:00"), uhr=lambda: next(z))
+    m = kb.messen(TITEL, lambda *a: (df("2026-12-29"), {}), "2026-12-29", utc("2026-12-30T03:00"), uhr=lambda: next(z))
     assert not m["bereit"]
 
 
 def test_protokoll_ohne_titel_und_kurse():
     aus, u = [], Uhr("2026-12-30T03:00")
-    kb.warten(TITEL, lambda *a: df("2026-12-29", 123.45, 123.45), u, u.schlafen, aus.append)
+    kb.warten(TITEL, lambda *a: (df("2026-12-29", 123.45, 123.45), {}), u, u.schlafen, aus.append)
     text = "".join(aus)
     assert "SPY" not in text and "T00" not in text and "123.45" not in text
 
@@ -159,10 +159,10 @@ def test_adj_close_fehlt_ist_d26():
     from yfinance import utils
     roh = pd.DataFrame({"Open": [9.0, 10.0], "High": [9.0, 10.0], "Low": [9.0, 10.0], "Close": [9.0, 10.0],
                         "Adj Close": [9.0, NAN], "Volume": [1, 1]}, index=pd.to_datetime(["2026-12-28", "2026-12-29"]))
-    assert not kb.vollstaendig(roh, "2026-12-29")
+    assert not kb.vollstaendig(roh, {}, "2026-12-29")
     assert pd.isna(utils.auto_adjust(roh.copy())["Close"].iloc[-1])
     roh["Adj Close"] = [9.0, 10.0]
-    assert kb.vollstaendig(roh, "2026-12-29")
+    assert kb.vollstaendig(roh, {}, "2026-12-29")
     assert utils.auto_adjust(roh.copy())["Close"].iloc[-1] == 10.0
 
 
@@ -175,3 +175,40 @@ def test_verdrahtung_im_workflow():
     assert a["needs"] == ["session-gate", "kursbereitschaft"]
     assert a["if"] == "${{ !cancelled() && needs.session-gate.outputs.ok == 'true' }}"
     assert k["timeout-minutes"] * 60 > kb.MAX_WARTEN_S + kb.RUNDENGRENZE_S
+
+
+LT = {"lastTrade": {"Price": 10.0, "Time": None}}
+
+
+@pytest.mark.parametrize("doppelt,unvollst,referenz_ok,bereit", [
+    ((), 0, True, True), (("SPY",), 0, False, False), (("T00",), 1, True, True),
+    (("T00", "T01", "T02"), 3, True, False)])
+def test_doppelzeile_zaehlt_nicht_als_schlusskurs(doppelt, unvollst, referenz_ok, bereit):
+    """KB03-1: Datum, Close und Adj Close gültig, aber `lastTrade` gesetzt."""
+    m = kb.messen(TITEL, lambda t, a, e: (df("2026-12-29"), LT if t in doppelt else {"lastTrade": None}),
+                  "2026-12-29", utc("2026-12-30T03:00"))
+    assert (m["unvollstaendig"], m["referenz_ok"], m["bereit"]) == (unvollst, referenz_ok, bereit)
+    assert m["doppelzeilen"] == len(doppelt)
+
+
+def test_lasttrade_entsteht_bei_zwei_zeilen_am_selben_tag():
+    """Gegenprobe an yfinance selbst: Der Abruf behält die Zusatzzeile und meldet die verworfene."""
+    from yfinance import utils
+    i = pd.to_datetime(["2026-12-28 09:30", "2026-12-29 09:30", "2026-12-29 16:00"]).tz_localize("America/New_York")
+    q = pd.DataFrame({"Close": [9.0, NAN, 10.0], "Adj Close": [9.0, NAN, 10.0], "Volume": [1, 1, 1]}, index=i)
+    d, verworfen = utils.fix_Yahoo_returning_live_separate(q, "1d", "America/New_York", False)
+    assert verworfen is not None and kb.vollstaendig(d, {}, "2026-12-29")
+    assert not kb.vollstaendig(d, {"lastTrade": {"Price": verworfen["Close"], "Time": verworfen.name}}, "2026-12-29")
+
+
+def test_protokoll_nennt_beginn_und_ende_der_runde():
+    """KB03-3: maßgeblich für die Auswertung ist `utc_ende`."""
+    import json
+    u, aus = Uhr("2026-12-30T03:00"), []
+
+    def laden(t, a, e):
+        u.t += timedelta(seconds=1)
+        return df("2026-12-29"), {}
+    kb.warten(TITEL, laden, u, u.schlafen, aus.append)
+    z = json.loads(aus[0].split("] ", 1)[1])
+    assert (z["utc"], z["utc_ende"]) == ("2026-12-30T03:00:00Z", "2026-12-30T03:00:41Z")
