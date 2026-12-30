@@ -68,22 +68,30 @@ def frist(start, r):
     return min(fest, start + timedelta(seconds=MAX_WARTEN_S))
 
 
+def meta_lesbar(meta):
+    """yf_laden liefert None, wenn die Metadaten fehlen, leer sind oder der Zugriff scheitert."""
+    return isinstance(meta, dict) and bool(meta)
+
+
 def vollstaendig(df, meta, r):
     """Doppelzeile (yfinance-Kennzeichen `lastTrade`): Die letzte Zeile kann vom laufenden Preis stammen
-    und zählt nicht als Schlusskurs, wie in d26_schatten.schlusskurs_status (KB03-1)."""
-    return ds.einordnen(df) == "sauber" and ds._letztes_datum(df) == r and not ds.hat_doppelzeile(meta)
+    und zählt nicht als Schlusskurs, wie in d26_schatten.schlusskurs_status (KB03-1). Ohne lesbare
+    Metadaten ist das nicht prüfbar; der Titel gilt dann als unvollständig (KB04-1)."""
+    return (ds.einordnen(df) == "sauber" and ds._letztes_datum(df) == r
+            and meta_lesbar(meta) and not ds.hat_doppelzeile(meta))
 
 
 def messen(titel, laden, r, jetzt, uhr=time.monotonic):
     """Eine Runde. Ausnahmen und nicht mehr gestartete Abrufe zählen als unvollständig."""
     start_s, end_s = ds.zeitfenster(jetzt)
-    t0, ref_ok, fehlt, ausnahmen, doppel = uhr(), False, 0, 0, 0
+    t0, ref_ok, fehlt, ausnahmen, doppel, unlesbar = uhr(), False, 0, 0, 0, 0
     for t in titel:
         ok = False
         if uhr() - t0 <= RUNDENGRENZE_S:
             try:
                 df, meta = laden(t, start_s, end_s)
                 doppel += ds.hat_doppelzeile(meta)
+                unlesbar += not meta_lesbar(meta)
                 ok = vollstaendig(df, meta, r)
             except Exception:
                 ausnahmen += 1
@@ -92,7 +100,7 @@ def messen(titel, laden, r, jetzt, uhr=time.monotonic):
         elif not ok:
             fehlt += 1
     return {"referenz_ok": ref_ok, "stichprobe": len(titel) - 1, "unvollstaendig": fehlt,
-            "ausnahmen": ausnahmen, "doppelzeilen": doppel,
+            "ausnahmen": ausnahmen, "doppelzeilen": doppel, "meta_unlesbar": unlesbar,
             "bereit": bool(ref_ok and len(titel) - 1 >= STICHPROBE_N and fehlt <= ERLAUBT_UNVOLLSTAENDIG)}
 
 

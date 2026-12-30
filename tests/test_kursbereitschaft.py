@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(W, "tools"))
 import kursbereitschaft as kb  # noqa: E402
 
 NAN = float("nan")
+META = {"symbol": "x"}          # lesbare Metadaten ohne `lastTrade`
 TITEL = ["SPY"] + [f"T{i:02d}" for i in range(40)]
 
 
@@ -40,8 +41,8 @@ class Uhr:
 def lade_ab(uhr, voll_ab, r, dauerhaft=(), ):
     def laden(t, a, e):
         if t in dauerhaft or uhr.t < utc(voll_ab):
-            return df(r, NAN, NAN), {}
-        return df(r), {}
+            return df(r, NAN, NAN), META
+        return df(r), META
     return laden
 
 
@@ -103,12 +104,12 @@ def test_spaeter_start_misst_einmal(start):
 
 def test_alte_zeile_ist_nicht_bereit():
     """Vollständige Zeile vom Vortag darf nicht als bereit gelten."""
-    assert not kb.messen(TITEL, lambda *a: (df("2026-12-28"), {}), "2026-12-29", utc("2026-12-30T02:31"))["bereit"]
+    assert not kb.messen(TITEL, lambda *a: (df("2026-12-28"), META), "2026-12-29", utc("2026-12-30T02:31"))["bereit"]
 
 
 @pytest.mark.parametrize("fehlend,bereit", [((), True), (("T00",), True), (("T00", "T01"), False), (("SPY",), False)])
 def test_schwelle(fehlend, bereit):
-    m = kb.messen(TITEL, lambda t, a, e: (df("2026-12-29", *((NAN, NAN) if t in fehlend else ())), {}), "2026-12-29", utc("2026-12-30T03:00"))
+    m = kb.messen(TITEL, lambda t, a, e: (df("2026-12-29", *((NAN, NAN) if t in fehlend else ())), META), "2026-12-29", utc("2026-12-30T03:00"))
     assert m["bereit"] is bereit
 
 
@@ -117,18 +118,18 @@ def test_ausnahmen_und_zu_kleine_stichprobe():
         raise RuntimeError("SPY geheim")
     m = kb.messen(TITEL, wirft, "2026-12-29", utc("2026-12-30T03:00"))
     assert not m["bereit"] and m["ausnahmen"] == 41
-    assert not kb.messen(TITEL[:10], lambda *a: (df("2026-12-29"), {}), "2026-12-29", utc("2026-12-30T03:00"))["bereit"]
+    assert not kb.messen(TITEL[:10], lambda *a: (df("2026-12-29"), META), "2026-12-29", utc("2026-12-30T03:00"))["bereit"]
 
 
 def test_rundengrenze():
     z = iter(range(0, 100000, 100))
-    m = kb.messen(TITEL, lambda *a: (df("2026-12-29"), {}), "2026-12-29", utc("2026-12-30T03:00"), uhr=lambda: next(z))
+    m = kb.messen(TITEL, lambda *a: (df("2026-12-29"), META), "2026-12-29", utc("2026-12-30T03:00"), uhr=lambda: next(z))
     assert not m["bereit"]
 
 
 def test_protokoll_ohne_titel_und_kurse():
     aus, u = [], Uhr("2026-12-30T03:00")
-    kb.warten(TITEL, lambda *a: (df("2026-12-29", 123.45, 123.45), {}), u, u.schlafen, aus.append)
+    kb.warten(TITEL, lambda *a: (df("2026-12-29", 123.45, 123.45), META), u, u.schlafen, aus.append)
     text = "".join(aus)
     assert "SPY" not in text and "T00" not in text and "123.45" not in text
 
@@ -158,7 +159,7 @@ LT = {"lastTrade": {"Price": 10.0, "Time": None}}
     (("T00", "T01", "T02"), 3, True, False)])
 def test_doppelzeile_zaehlt_nicht_als_schlusskurs(doppelt, unvollst, referenz_ok, bereit):
     """KB03-1: Datum, Close und Adj Close gültig, aber `lastTrade` gesetzt."""
-    m = kb.messen(TITEL, lambda t, a, e: (df("2026-12-29"), LT if t in doppelt else {"lastTrade": None}),
+    m = kb.messen(TITEL, lambda t, a, e: (df("2026-12-29"), LT if t in doppelt else {"symbol": "x", "lastTrade": None}),
                   "2026-12-29", utc("2026-12-30T03:00"))
     assert (m["unvollstaendig"], m["referenz_ok"], m["bereit"]) == (unvollst, referenz_ok, bereit)
     assert m["doppelzeilen"] == len(doppelt)
@@ -170,7 +171,7 @@ def test_lasttrade_entsteht_bei_zwei_zeilen_am_selben_tag():
     i = pd.to_datetime(["2026-12-28 09:30", "2026-12-29 09:30", "2026-12-29 16:00"]).tz_localize("America/New_York")
     q = pd.DataFrame({"Close": [9.0, NAN, 10.0], "Adj Close": [9.0, NAN, 10.0], "Volume": [1, 1, 1]}, index=i)
     d, verworfen = utils.fix_Yahoo_returning_live_separate(q, "1d", "America/New_York", False)
-    assert verworfen is not None and kb.vollstaendig(d, {}, "2026-12-29")
+    assert verworfen is not None and kb.vollstaendig(d, META, "2026-12-29")
     assert not kb.vollstaendig(d, {"lastTrade": {"Price": verworfen["Close"], "Time": verworfen.name}}, "2026-12-29")
 
 
@@ -181,7 +182,46 @@ def test_protokoll_nennt_beginn_und_ende_der_runde():
 
     def laden(t, a, e):
         u.t += timedelta(seconds=1)
-        return df("2026-12-29"), {}
+        return df("2026-12-29"), META
     kb.warten(TITEL, laden, u, u.schlafen, aus.append)
     z = json.loads(aus[0].split("] ", 1)[1])
     assert (z["utc"], z["utc_ende"]) == ("2026-12-30T03:00:00Z", "2026-12-30T03:00:41Z")
+
+
+@pytest.mark.parametrize("meta", [None, {}, [], "x"])
+@pytest.mark.parametrize("betroffen,unvollst,referenz_ok,bereit", [
+    (("SPY",), 0, False, False), (("T00",), 1, True, True), (("T00", "T01", "T02"), 3, True, False)])
+def test_unlesbare_metadaten_zaehlen_nicht_als_schlusskurs(meta, betroffen, unvollst, referenz_ok, bereit):
+    """KB04-1: Kurszeile gültig, `lastTrade` aber nicht prüfbar."""
+    m = kb.messen(TITEL, lambda t, a, e: (df("2026-12-29"), meta if t in betroffen else META),
+                  "2026-12-29", utc("2026-12-30T03:00"))
+    assert (m["unvollstaendig"], m["referenz_ok"], m["bereit"]) == (unvollst, referenz_ok, bereit)
+    assert m["meta_unlesbar"] == len(betroffen)
+
+
+class _Kaputt:
+    @property
+    def _history_metadata(self):
+        raise RuntimeError("Feld entfernt")
+
+
+class _Meta:
+    def __init__(self, m):
+        self._history_metadata = m
+
+
+@pytest.mark.parametrize("ph,bereit", [
+    (_Meta({"symbol": "x"}), True), (_Meta({"symbol": "x", "lastTrade": {"Price": 1.0}}), False),
+    (_Meta(None), False), (_Meta({}), False), (_Kaputt(), False), (None, False)])
+@pytest.mark.parametrize("betroffen", ["SPY", "alle_ausser_SPY"])
+def test_abrufweg_von_history_bis_bereit(ph, bereit, betroffen):
+    """KB04-1: Ticker.history() -> yf_laden() -> Bereitschaft, mit nachgebildetem yfinance."""
+    class Yf:
+        class Ticker:
+            def __init__(self, t):
+                self._price_history = ph if (t == "SPY") == (betroffen == "SPY") else _Meta({"symbol": "x"})
+
+            def history(self, **kw):
+                return df("2026-12-29")
+    m = kb.messen(TITEL, lambda t, a, e: kb.ds.yf_laden(Yf, t, a, e), "2026-12-29", utc("2026-12-30T03:00"))
+    assert m["bereit"] is bereit and m["ausnahmen"] == 0
