@@ -25,7 +25,9 @@ ERLAUBT_UNVOLLSTAENDIG = 2           # Archivprobe 06.10.-06.11.2026: sauber hoe
 ABSTAND_S = 15 * 60
 MAX_WARTEN_S = 5 * 3600 + 20 * 60     # unter dem Job-Timeout (350 min) und dem GitHub-Limit (6 h)
 RUNDENGRENZE_S = 180.0
-FRIST_UTC = (9, 0)                    # danach wird nicht mehr gewartet (Wächter: 09:45 UTC)
+# Danach wird nicht mehr gewartet. ko-watchdog prüft um 04:15 UTC, ob ein frischer Stand vorliegt;
+# Auslösen bis KV-Schreiben dauerte höchstens 9,6 min (92 Läufe, 06.10.-30.12.2026).
+FRIST_UTC = (3, 45)
 SCHLUSSGRENZE_UTC = "21:30"           # wie market_aggregator.NYSE_SESSION_CUTOFF_UTC
 # Kopie von market_aggregator.NYSE_HOLIDAYS; Gleichheit prüft tests/test_kursbereitschaft.py.
 FEIERTAGE = frozenset([
@@ -62,7 +64,7 @@ def referenztag(jetzt):
 
 
 def frist(start, r):
-    """Frühere der beiden Grenzen: 09:00 UTC am Kalendertag nach R, oder Start + MAX_WARTEN_S.
+    """Frühere der beiden Grenzen: FRIST_UTC am Kalendertag nach R, oder Start + MAX_WARTEN_S.
     Liegt der Start schon dahinter, wird genau einmal gemessen."""
     tag = date.fromisoformat(r) + timedelta(days=1)
     fest = datetime(tag.year, tag.month, tag.day, *FRIST_UTC, tzinfo=timezone.utc)
