@@ -1,0 +1,56 @@
+# Wegwerf-Probe zu uiq-tracker #144: Bedingungen des Warte-Jobs. Nur auf diesem Branch.
+name: Probe Warte-Job
+on:
+  push:
+    branches: [probe-wartejob-abbruch]
+permissions:
+  contents: read
+concurrency:
+  group: probe-wartejob
+  cancel-in-progress: false
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs: {ok: 'true'}
+    steps: [{run: echo gate}]
+  p_zeitlimit:
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    continue-on-error: true
+    steps: [{run: sleep 300}]
+  p_fehler:
+    needs: gate
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps: [{run: exit 1}]
+  p_nicht_noetig:
+    needs: gate
+    runs-on: ubuntu-latest
+    outputs: {noetig: 'false'}
+    steps: [{run: echo x}]
+  w_nicht_noetig:
+    needs: [gate, p_nicht_noetig]
+    if: ${{ !cancelled() && needs.gate.outputs.ok == 'true' && needs.p_nicht_noetig.outputs.noetig != 'false' }}
+    runs-on: ubuntu-latest
+    steps: [{run: echo x}]
+  agg_nach_zeitlimit:
+    needs: [gate, p_zeitlimit]
+    if: ${{ !cancelled() && needs.gate.outputs.ok == 'true' && needs.p_zeitlimit.outputs.noetig != 'false' }}
+    runs-on: ubuntu-latest
+    steps: [{run: echo laeuft}]
+  agg_nach_fehler:
+    needs: [gate, p_fehler]
+    if: ${{ !cancelled() && needs.gate.outputs.ok == 'true' && needs.p_fehler.outputs.noetig != 'false' }}
+    runs-on: ubuntu-latest
+    steps: [{run: echo laeuft}]
+  agg_nicht_noetig:
+    needs: [gate, p_nicht_noetig, w_nicht_noetig]
+    if: ${{ !cancelled() && needs.gate.outputs.ok == 'true' && needs.p_nicht_noetig.outputs.noetig != 'false' }}
+    runs-on: ubuntu-latest
+    steps: [{run: echo laeuft}]
+  schatten:
+    needs: agg_nicht_noetig
+    if: always() && needs.agg_nicht_noetig.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps: [{run: echo x}]
