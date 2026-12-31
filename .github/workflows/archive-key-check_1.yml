@@ -1,0 +1,126 @@
+# Workflow-Version: v1.1 (31.12.2026, Claude + Axel)
+#
+# v1.1: (a) Optionales Eingabefeld expected_fp: Fingerprint eines neuen Deploy
+#       Keys, ohne diese Datei zu aendern. Leer = hinterlegter Fingerprint.
+#       (b) Zeigt den Schluesseltyp an und warnt bei Kurven unter 384 Bit.
+#       (c) RSA-Hostschluessel von GitHub zusaetzlich verankert und in
+#       Schritt 5 einzeln geprueft. Anlass: NSA/NIST 30.12.2026.
+# v1.0 (29.09.2026): Erstfassung.
+#
+# Zweck: prueft das Secret ARCHIVE_DEPLOY_KEY gegen das private Repo
+# ahsub/uiq-archive, OHNE etwas zu veraendern und ohne Aggregator-Lauf.
+# Anlass: Einfuehrung market-aggregator.yml v1.6 (Snapshots nur noch privat,
+# Befundregister S6). Das Secret ist verschluesselt und von aussen nicht
+# einsehbar - nur ein Lauf mit dem echten Secret belegt, dass privater
+# Schluessel (Secret) und Deploy Key (uiq-archive) zusammenpassen.
+#
+# Prueft in dieser Reihenfolge, jeder Schritt bricht bei Fehler ROT ab:
+#   1. Secret vorhanden und als SSH-Schluessel lesbar
+#   2. Fingerprint des Secrets == Fingerprint des Deploy Keys in uiq-archive
+#      (Settings -> Deploy keys: "ko-aggregator nightly")
+#   3. Lesezugriff (git ls-remote)
+#   4. Schreibrecht per Push-TROCKENLAUF (git push --dry-run): GitHub
+#      verweigert read-only-Keys schon beim Verbindungsaufbau; es wird
+#      nichts uebertragen und kein Branch angelegt (lokal verifiziert).
+#   5. Lesezugriff nur ueber den RSA-Hostschluessel (Rueckfall ohne Ed25519)
+# Ausloesung nur manuell (workflow_dispatch). Kann bleiben und bei jedem
+# Schluesseltausch erneut gestartet werden.
+
+name: Archive-Key-Check (uiq-archive)
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_fp:
+        description: 'Fingerprint des neuen Deploy Keys (SHA256:...), leer = hinterlegter'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # Fingerprint des am 29.09.2026 hinterlegten Deploy Keys
+      # "ko-aggregator nightly" (uiq-archive -> Settings -> Deploy keys).
+      # Bei einem Schluesseltausch zuerst ueber das Eingabefeld pruefen,
+      # danach hier mitziehen.
+      EXPECTED_FP: ${{ inputs.expected_fp || 'SHA256:r+mC/we4eZFOPdkeL1f1Q0T0BR4a/b6/ZEAsnQglNsI' }}
+      ARCHIVE_URL: 'git@github.com:ahsub/uiq-archive.git'
+    steps:
+      - name: Deploy Key gegen uiq-archive pruefen (ohne Aenderung)
+        env:
+          ARCHIVE_DEPLOY_KEY: ${{ secrets.ARCHIVE_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+
+          echo "1/5 Secret vorhanden und lesbar"
+          if [ -z "${ARCHIVE_DEPLOY_KEY:-}" ]; then
+            echo "::error::Secret ARCHIVE_DEPLOY_KEY fehlt oder ist leer"
+            exit 1
+          fi
+          keyfile="$RUNNER_TEMP/archive_key"
+          trap 'rm -f "$keyfile" "$keyfile.pub"' EXIT
+          printf '%s\n' "$ARCHIVE_DEPLOY_KEY" > "$keyfile"
+          chmod 600 "$keyfile"
+          if ! ssh-keygen -y -f "$keyfile" > "$keyfile.pub" 2>/dev/null; then
+            echo "::error::Secret ist kein lesbarer privater SSH-Schluessel (unvollstaendig kopiert? BEGIN/END-Zeilen fehlen? Passphrase gesetzt?)"
+            exit 1
+          fi
+          echo "   ok"
+
+          echo "2/5 Fingerprint Secret vs. Deploy Key"
+          fp=$(ssh-keygen -lf "$keyfile.pub" | awk '{print $2}')
+          echo "   Secret:     $fp"
+          echo "   Deploy Key: $EXPECTED_FP"
+          if [ "$fp" != "$EXPECTED_FP" ]; then
+            echo "::error::Fingerprint passt NICHT - Secret und Deploy Key gehoeren nicht zum selben Schluesselpaar"
+            exit 1
+          fi
+          echo "   ok - gleiches Schluesselpaar"
+          keytype=$(awk '{print $1}' "$keyfile.pub")
+          echo "   Schluesseltyp: $keytype"
+          case "$keytype" in
+            ssh-ed25519|ecdsa-sha2-nistp256)
+              echo "::warning::Deploy Key nutzt eine Kurve unter 384 Bit ($keytype) - Tausch gegen ECDSA P-384 empfohlen" ;;
+          esac
+
+          # GitHub-Hostschluessel fest verankert (docs.github.com, Ed25519
+          # SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU), wie in
+          # market-aggregator.yml v1.6
+          # Zusaetzlich der RSA-Hostschluessel (3072 Bit, SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s):
+          # Rueckfall, falls GitHub Ed25519 abstellt. Der ECDSA-Schluessel (P-256) fehlt bewusst.
+          {
+            echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+            echo "github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk="
+          } > "$RUNNER_TEMP/archive_known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $keyfile -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/archive_known_hosts"
+
+          echo "3/5 Lesezugriff"
+          if ! git ls-remote "$ARCHIVE_URL" HEAD; then
+            echo "::error::Kein Lesezugriff auf uiq-archive mit diesem Schluessel"
+            exit 1
+          fi
+          echo "   ok"
+
+          echo "4/5 Schreibrecht (Push-Trockenlauf, keine Aenderung)"
+          arch="$RUNNER_TEMP/uiq-archive"
+          git clone -q --depth 1 --filter=blob:none --no-checkout "$ARCHIVE_URL" "$arch"
+          if ! git -C "$arch" push --dry-run origin HEAD:refs/heads/key-check-dryrun; then
+            echo "::error::Kein Schreibrecht - beim Deploy Key 'Allow write access' anhaken"
+            exit 1
+          fi
+          echo "   ok"
+
+          echo "5/5 Rueckfall: Zugriff nur ueber den RSA-Hostschluessel"
+          if ! GIT_SSH_COMMAND="$GIT_SSH_COMMAND -o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256" git ls-remote "$ARCHIVE_URL" HEAD; then
+            echo "::error::Zugriff ueber den RSA-Hostschluessel gescheitert - Rueckfall ohne Ed25519 funktioniert nicht"
+            exit 1
+          fi
+          echo "   ok"
+
+          echo "ERGEBNIS: Deploy Key passt, Lese- und Schreibrecht bestaetigt. Der Archiv-Schritt im Nachtlauf kann pushen."
