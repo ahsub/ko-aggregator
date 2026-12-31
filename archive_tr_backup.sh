@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # archive_tr_backup.sh — TR-Backup ins private Repo ahsub/uiq-archive
 # =====================================================================
-# Version 1.0.1 (01.12.2026, Claude + Axel; Review ChatGPT 01.12.2026 umgesetzt)
+# Version 1.0.2 (31.12.2026, Claude + Axel)
 #
+# v1.0.2: Neben dem Ed25519- auch den RSA-Hostschluessel von GitHub verankert
+#   (Anlass: NSA/NIST 30.12.2026). Sonst unveraendert.
+# v1.0.1 (01.12.2026; Review ChatGPT 01.12.2026 umgesetzt)
 # v1.0.1: Eindeutiger Status fuer den Workflow ueber $GITHUB_OUTPUT:
 #   archived=true   vollstaendiges Paar (gz + meta) archiviert oder bereits
 #                   unveraendert in uiq-archive vorhanden -> erst DANN darf
@@ -122,7 +125,12 @@ if [ "${SKIP_SSH:-0}" != "1" ]; then
   chmod 600 "$keyfile"
   # GitHub-Hostschluessel fest verankert (docs.github.com, "GitHub's SSH key
   # fingerprints", Ed25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU)
-  echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/archive_known_hosts_tr"
+  # Zusaetzlich der RSA-Hostschluessel (3072 Bit, SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s):
+  # Rueckfall, falls GitHub Ed25519 abstellt. Der ECDSA-Schluessel (P-256) fehlt bewusst.
+  {
+    echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+    echo "github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk="
+  } > "$RUNNER_TEMP/archive_known_hosts_tr"
   export GIT_SSH_COMMAND="ssh -i $keyfile -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/archive_known_hosts_tr"
 fi
 
