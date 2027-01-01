@@ -1,0 +1,30 @@
+# Schattenmessung „Kursverlauf“ (uiq-tracker #144, Konzept Entwurf 3, Abnahme Axel 01.01.2027).
+# Nur Beobachtung: kein Secret, kein KV, kein Archiv, keine Verbindung zum Aggregator.
+# Rückweg: diese Datei löschen. Nach fünf gezählten Nächten, spätestens nach dem 22.01.2027, entfernen.
+name: Kursverlauf Schatten
+on:
+  schedule:
+    - cron: '7 14-23 * * 1-5'   # stündlich, weil GitHub stark verspätet startet; zu frühe Läufe enden sofort
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:                    # ein laufender, ein wartender Lauf; ein neuerer ersetzt den wartenden
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+jobs:
+  kursverlauf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355        # Messbeginn ab 21:55 UTC, letzte Runde 03:35 UTC
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install --upgrade pip
+          pip install "yfinance==1.5.2" requests numpy pandas
+      - run: python tools/kursverlauf_schatten.py
+        env:
+          PYTHONUNBUFFERED: "1"
