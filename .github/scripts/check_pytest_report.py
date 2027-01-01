@@ -30,6 +30,7 @@ REQUIRED_FILES = (  # feste Soll-Liste (REVIEW-04); neue Pflicht-Testdateien hie
     "test_dce_public.py",
     "test_earnings_estimates_archive.py",
     "test_earnings_status.py",
+    "test_kursverlauf_schatten.py",
     "test_leaderboard_meta.py",
     "test_options_leaderboard_scores.py",
     "test_regime.py",

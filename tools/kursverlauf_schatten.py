@@ -28,6 +28,7 @@ RUNDENGRENZE_S = 180.0             # danach beginnt in der Runde kein Abruf mehr
 MAX_VERZUG = timedelta(seconds=60)  # eine durch die Vorrunde verspätete Runde wird nicht nachgeholt
 MIN_ZEILEN = 20                    # Annahmeschwelle des Aggregators
 MIN_RUNDEN_GEZAEHLT = 12
+ANLASSNACHT = date(2027, 1, 1)     # Anlass der Messung, zählt laut Konzept nicht (KB08-1)
 LETZTE_MESSNACHT = date(2027, 1, 22)
 REIHENFOLGEN = ("ABBA", "BAAB")    # Runde 1, 3, … / Runde 2, 4, …
 VERSUCH = {"A": "2y_explicit", "B": "history"}
@@ -56,6 +57,8 @@ def plan(t0):
     m = messnacht(t0)
     r = m - timedelta(days=1)
     zeiten = messzeiten(m)
+    if m <= ANLASSNACHT:
+        return "ausgeschlossen", m, r, []
     if m > LETZTE_MESSNACHT:
         return "beendet", m, r, []
     if not handelstag(r):

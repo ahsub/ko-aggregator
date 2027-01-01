@@ -81,6 +81,10 @@ def test_messbeginn(t0, status, m, erste, anzahl):
 
 
 @pytest.mark.parametrize("t0,status", [
+    ("2026-12-31T21:54:00", "ausgeschlossen"),      # Nacht zum 01.01. ist Anlass, zählt nicht (KB08-1)
+    ("2026-12-31T22:07:00", "ausgeschlossen"),
+    ("2027-01-01T03:34:59", "ausgeschlossen"),
+    ("2027-01-01T03:35:00", "kein_handelstag"),
     ("2027-01-02T23:00:00", "kein_handelstag"),     # Samstag -> R Samstag
     ("2027-01-01T22:30:00", "kein_handelstag"),     # Neujahr
     ("2027-01-18T22:30:00", "kein_handelstag"),     # Martin Luther King Day
@@ -154,6 +158,27 @@ def test_ausnahme_und_rundengrenze():
     assert "geheim" not in json.dumps(aus) and "123.45" not in json.dumps(aus)
 
 
+@pytest.mark.parametrize("dauer,begonnen", [(179, 2), (180, 2), (181, 1)])
+def test_grenze_180_sekunden(dauer, begonnen):
+    """Genau 180 s seit Rundenbeginn: nächster Abruf beginnt noch; darüber nicht mehr. Nur der erste dauert."""
+    u, n = Uhr("2027-01-05T03:34:00"), []
+
+    def erster_langsam(*a):
+        n.append(1)
+        u.t += timedelta(seconds=dauer if len(n) == 1 else 10)
+        return tabelle(), META
+    runde = lauf(None, {"A": erster_langsam, "B": erster_langsam}, u)[1][0]
+    assert runde["begonnen"] == begonnen
+
+
+@pytest.mark.parametrize("verzug,begonnen", [(59, 4), (60, 4), (61, 0)])
+def test_grenze_60_sekunden_verzug(verzug, begonnen):
+    mz, u = kv.messzeiten(M)[3], Uhr("2027-01-05T00:50:00")
+    u.t = mz + timedelta(seconds=verzug)
+    lader = {w: lambda *a: (tabelle(), META) for w in "AB"}
+    assert kv.runde_messen(4, mz, lader, R, kv.abfragefenster(M), u, u.sekunden)["begonnen"] == begonnen
+
+
 def test_verspaetete_runde_wird_nicht_nachgeholt():
     u, n = Uhr("2027-01-05T03:19:00"), []
 
@@ -175,7 +200,8 @@ def test_misst_weiter_nach_vollstaendig_und_schreibt_jede_runde():
         "V": False, "W": False, "C": False, "runden_auswertbar": 15, "gezaehlt": True}
 
 
-@pytest.mark.parametrize("t0,status", [("2027-01-04T18:07:00", "zu_frueh"), ("2027-01-02T23:00:00", "kein_handelstag"),
+@pytest.mark.parametrize("t0,status", [("2026-12-31T22:07:00", "ausgeschlossen"), ("2027-01-04T18:07:00", "zu_frueh"),
+                                       ("2027-01-02T23:00:00", "kein_handelstag"),
                                        ("2027-01-25T22:30:00", "beendet")])
 def test_ohne_messung_kein_abruf(t0, status):
     def verboten(*a):
