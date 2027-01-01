@@ -1,13 +1,14 @@
 """Kursbereitschaft (uiq-tracker #144): wartet, bis Yahoo die Schlusskurse des Referenz-Handelstags R
-geliefert hat. Derzeit NUR Schattenmessung (kursbereitschaft-schatten.yml, Freigabe Axel 30.12.2026,
-14:35 MEZ); die Verbindung mit dem Job `aggregate` ist nicht freigegeben.
+geliefert hat. Vorgeschalteter Job in market-aggregator.yml, Schalter: Repository-Variable
+KURSBEREITSCHAFT.
 
 Prüft in Abständen das Referenzsymbol und eine feste Stichprobe von 40 US-Titeln mit demselben
 Zeitfenster wie der Aggregator. BEREIT, wenn die letzte Zeile des Referenzsymbols zu R gehört und
-vollständig ist und höchstens ein Titel der Stichprobe diese Bedingung verfehlt.
+vollständig ist und höchstens zwei Titel der Stichprobe diese Bedingung verfehlen. Verlangt werden `Close` und `Adj Close`:
+Der Aggregator ruft mit auto_adjust=True ab; fehlt `Adj Close`, wird die Zeile dort leer (D26).
 
 Ergebnis (GITHUB_OUTPUT `status`): bereit | frist | fehler | aus. Der Exit-Code ist immer 0: Bei
-`frist` und `fehler` soll der Aggregator später laufen wie ohne diese Prüfung. Schreibt nichts in KV, Archiv oder
+`frist` und `fehler` läuft der Aggregator wie ohne diese Prüfung. Schreibt nichts in KV, Archiv oder
 Repository, braucht kein Secret. Protokoll: nur Zählwerte, keine Titelnamen, keine Kurse.
 """
 import json
@@ -20,11 +21,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import d26_schatten as ds  # noqa: E402
 
 STICHPROBE_N = 40
-ERLAUBT_UNVOLLSTAENDIG = 1
+ERLAUBT_UNVOLLSTAENDIG = 2           # Archivprobe 06.10.-06.11.2026: sauber hoechstens 2, D26 mindestens 5
 ABSTAND_S = 15 * 60
 MAX_WARTEN_S = 5 * 3600 + 20 * 60     # unter dem Job-Timeout (350 min) und dem GitHub-Limit (6 h)
 RUNDENGRENZE_S = 180.0
-FRIST_UTC = (9, 0)                    # danach wird nicht mehr gewartet (Wächter: 09:45 UTC)
+# Danach wird nicht mehr gewartet. ko-watchdog prüft um 04:15 UTC, ob ein frischer Stand vorliegt;
+# Auslösen bis KV-Schreiben dauerte höchstens 9,6 min (92 Läufe, 06.10.-30.12.2026).
+FRIST_UTC = (3, 45)
 SCHLUSSGRENZE_UTC = "21:30"           # wie market_aggregator.NYSE_SESSION_CUTOFF_UTC
 # Kopie von market_aggregator.NYSE_HOLIDAYS; Gleichheit prüft tests/test_kursbereitschaft.py.
 FEIERTAGE = frozenset([
@@ -61,7 +64,7 @@ def referenztag(jetzt):
 
 
 def frist(start, r):
-    """Frühere der beiden Grenzen: 09:00 UTC am Kalendertag nach R, oder Start + MAX_WARTEN_S.
+    """Frühere der beiden Grenzen: FRIST_UTC am Kalendertag nach R, oder Start + MAX_WARTEN_S.
     Liegt der Start schon dahinter, wird genau einmal gemessen."""
     tag = date.fromisoformat(r) + timedelta(days=1)
     fest = datetime(tag.year, tag.month, tag.day, *FRIST_UTC, tzinfo=timezone.utc)

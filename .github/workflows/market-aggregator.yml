@@ -305,9 +305,50 @@ jobs:
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
           echo "Session-Schranke: event=$EVENT_NAME start=$(date -u +%FT%TZ) ok=$ok"
 
-  aggregate:
+  # Kursbereitschaft (#144): wartet, bis Yahoo die Schlusskurse des Referenztags geliefert hat
+  # (tools/kursbereitschaft.py). Schalter: Repository-Variable KURSBEREITSCHAFT ('true' = an);
+  # ohne sie endet der Job sofort mit status=aus. Gewartet wird nur bis 03:45 UTC, damit der neue
+  # Stand in KV steht, bevor ko-watchdog um 04:15 UTC prueft (sonst Zweitlauf, #184).
+  # Der Job darf `aggregate` nie verhindern.
+  kursbereitschaft:
     needs: session-gate
     if: needs.session-gate.outputs.ok == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    continue-on-error: true
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.warten.outputs.status }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Python 3.11 Setup
+        if: vars.KURSBEREITSCHAFT == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies (yfinance gepinnt wie aggregate)
+        if: vars.KURSBEREITSCHAFT == 'true'
+        run: |
+          pip install --upgrade pip
+          pip install "yfinance==1.5.2" requests numpy pandas
+
+      - name: Warten auf Schlusskurse
+        id: warten
+        env:
+          KURSBEREITSCHAFT: ${{ vars.KURSBEREITSCHAFT }}
+          PYTHONUNBUFFERED: "1"
+        run: python3 tools/kursbereitschaft.py
+
+  aggregate:
+    needs: [session-gate, kursbereitschaft]
+    # !cancelled(): laeuft auch, wenn kursbereitschaft scheitert (Verhalten wie zuvor).
+    if: ${{ !cancelled() && needs.session-gate.outputs.ok == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:

@@ -83,10 +83,13 @@ def test_sofort_bereit_ohne_pause():
     assert u.pausen == 0
 
 
-def test_frist_wie_15_12():
-    u = Uhr("2026-12-16T04:15")
-    s, _ = kb.warten(TITEL, lade_ab(u, "2026-12-16T18:00", "2026-12-15"), u, u.schlafen, lambda x: None)
-    assert s == "frist" and utc("2026-12-16T08:30") < u.t <= utc("2026-12-16T09:00")
+@pytest.mark.parametrize("start", ["2026-12-17T00:10", "2026-12-17T01:17", "2026-12-17T02:06", "2026-12-17T03:30"])
+def test_frist_laesst_dem_waechter_keinen_anlass(start):
+    """Kurse kommen nicht: Warten endet so früh, dass der Stand vor 04:15 UTC in KV steht (Konzept Entwurf 4, 4)."""
+    u = Uhr(start)
+    s, _ = kb.warten(TITEL, lade_ab(u, "2026-12-17T18:00", "2026-12-16"), u, u.schlafen, lambda x: None)
+    spaetestens = u.t + timedelta(seconds=kb.RUNDENGRENZE_S) + timedelta(minutes=9.6)
+    assert s == "frist" and u.t <= utc("2026-12-17T03:45") and spaetestens < utc("2026-12-17T04:00")
 
 
 def test_hoechstdauer_bei_fruehem_start():
@@ -95,8 +98,9 @@ def test_hoechstdauer_bei_fruehem_start():
     assert s == "frist" and u.t <= utc("2026-12-16T03:25")
 
 
-@pytest.mark.parametrize("start", ["2026-12-16T09:43", "2026-12-16T12:59", "2026-12-19T14:00"])
+@pytest.mark.parametrize("start", ["2026-12-16T03:31", "2026-12-16T04:09", "2026-12-16T09:43", "2026-12-16T12:59", "2026-12-19T14:00"])
 def test_spaeter_start_misst_einmal(start):
+    """Kein Warten, also Verhalten wie ohne den Job."""
     u = Uhr(start)
     s, n = kb.warten(TITEL, lambda *a: (None, None), u, u.schlafen, lambda x: None)
     assert (s, n, u.pausen) == ("frist", 1, 0)
@@ -107,7 +111,7 @@ def test_alte_zeile_ist_nicht_bereit():
     assert not kb.messen(TITEL, lambda *a: (df("2026-12-28"), META), "2026-12-29", utc("2026-12-30T02:31"))["bereit"]
 
 
-@pytest.mark.parametrize("fehlend,bereit", [((), True), (("T00",), True), (("T00", "T01"), False), (("SPY",), False)])
+@pytest.mark.parametrize("fehlend,bereit", [((), True), (("T00",), True), (("T00", "T01"), True), (("T00", "T01", "T02"), False), (("SPY",), False)])
 def test_schwelle(fehlend, bereit):
     m = kb.messen(TITEL, lambda t, a, e: (df("2026-12-29", *((NAN, NAN) if t in fehlend else ())), META), "2026-12-29", utc("2026-12-30T03:00"))
     assert m["bereit"] is bereit
@@ -149,6 +153,29 @@ def test_stichprobe_aus_gesamtem_us_universum():
     s = kb.ds.stichprobe(u, kb.STICHPROBE_N)
     assert len(set(u)) > 500 and len(set(s)) == 40 and "SPY" not in s
     assert not any(t.endswith("-USD") or "." in t for t in s)
+
+
+def test_adj_close_fehlt_ist_d26():
+    """KB01-2: Close vorhanden, Adj Close fehlt. Der Aggregator (auto_adjust=True) sieht dann keinen Schlusskurs."""
+    from yfinance import utils
+    roh = pd.DataFrame({"Open": [9.0, 10.0], "High": [9.0, 10.0], "Low": [9.0, 10.0], "Close": [9.0, 10.0],
+                        "Adj Close": [9.0, NAN], "Volume": [1, 1]}, index=pd.to_datetime(["2026-12-28", "2026-12-29"]))
+    assert not kb.vollstaendig(roh, META, "2026-12-29")
+    assert pd.isna(utils.auto_adjust(roh.copy())["Close"].iloc[-1])
+    roh["Adj Close"] = [9.0, 10.0]
+    assert kb.vollstaendig(roh, META, "2026-12-29")
+    assert utils.auto_adjust(roh.copy())["Close"].iloc[-1] == 10.0
+
+
+def test_verdrahtung_im_workflow():
+    import yaml
+    with open(os.path.join(W, ".github", "workflows", "market-aggregator.yml"), encoding="utf-8") as f:
+        j = yaml.safe_load(f)["jobs"]
+    k, a = j["kursbereitschaft"], j["aggregate"]
+    assert k["needs"] == "session-gate" and k["continue-on-error"] is True and "secrets." not in str(k)
+    assert a["needs"] == ["session-gate", "kursbereitschaft"]
+    assert a["if"] == "${{ !cancelled() && needs.session-gate.outputs.ok == 'true' }}"
+    assert k["timeout-minutes"] * 60 > kb.MAX_WARTEN_S + kb.RUNDENGRENZE_S
 
 
 LT = {"lastTrade": {"Price": 10.0, "Time": None}}
