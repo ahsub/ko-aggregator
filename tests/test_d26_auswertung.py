@@ -227,6 +227,86 @@ def test_v5_widerspruch_zwischen_halbcent_und_summen(seite):
         assert werte(n, s) == (U, P if seite == "nacht" else U, U)
 
 
+WIDERSPRUCH_SPAET = [                       # einzeln gültige Werte, die nicht zueinander passen
+    ("W2 nach Schluss ohne gültigen Preis", {(*Q, "n_gueltig"): 20}),
+    ("W3 Doppelzeile neben 21 gültigen", {(*S, "n_doppelzeile"): 1}),
+    ("W3 auf Cent ohne gültigen Schlusskurs", {(*S, "n_gueltig"): 20}),
+    ("W4 Vergleiche ohne Preis nach Schluss", {(*Q, "n_nach_schluss"): 0}),
+    ("W4 ein Vergleich zu viel", {(*Q, "n_nach_schluss"): 20}),
+    ("W4 mehr Vergleiche als Schlusskurse", {(*S, "n_gueltig"): 20, (*S, "n_rundung_klein"): 20}),
+    ("PB16-1, Lauf 1", {(*Q, "n_nach_schluss"): 0}),
+    ("PB16-1, Lauf 2", {(*Q, "n_nach_schluss"): 0, (*Q, "n_rundung_klein"): 0}),
+    ("PB16-1, alle Zähler null", {(*Q, "n_gueltig"): 0, (*Q, "n_nach_schluss"): 0}),
+    ("W5 gleiche Werte, andere Rundungszahl", {(*Q, "n_rundung_klein"): 20}),
+    ("W5 gleiche Werte, andere Halbcent-Zahl", {(*Q, "n_halbcent"): 1, (*Q, "preise_cent_ab"): "a" * 64}),
+    ("W5 gleiche Werte, andere Cent-Summe", {(*Q, "preise_cent"): "a" * 64, (*Q, "preise_cent_ab"): "a" * 64}),
+    ("W5 gleiche Preise und Zeiten, andere Preise", {(*Q, "preise"): "a" * 64}),
+]
+
+
+@pytest.mark.parametrize("nr,felder", WIDERSPRUCH_SPAET, ids=[z[0] for z in WIDERSPRUCH_SPAET])
+def test_v5_widerspruch_spaetere_seite(nr, felder):
+    for n, s in ((GUT, GUT_S), (ABW_N, ABW_S)):           # sonst positiv, sonst negativ
+        for pfad, wert in felder.items():
+            s = _setze(s, wert, *pfad)
+        e = da.auswerten(n, s, R, "yahoo_meta", v0=True)
+        assert werte(n, s) == (U, U, U) and not e["voraussetzungen"]["V5"] and not e["stoppsignal"]
+
+
+def test_w3_auch_ohne_direktvergleich():
+    """Im Regelfall (L17) gibt es keinen Vergleich zu R; W3 muss dann allein greifen."""
+    s = _naechster_tag([])
+    assert da.spaet_gueltig(s, "yahoo_meta", R)
+    assert not da.spaet_gueltig(_setze(s, 20, *S, "n_gueltig"), "yahoo_meta", R)
+    assert not da.spaet_gueltig(_setze(s, 1, *S, "n_doppelzeile"), "yahoo_meta", R)
+
+
+def test_v5_widerspruch_nachtseite():
+    for n, s, d in ((GUT, GUT_S, P), (ABW_N, ABW_S, X)):
+        # W2 betrifft nur die Nachtseite; D des späteren Laufs bleibt gültig
+        assert werte(_setze(n, 20, *Q, "n_gueltig"), s) == (U, d, U)
+        # W5 betrifft das Paar; welche Seite falsch ist, bleibt offen
+        assert werte(_setze(n, 20, *Q, "n_rundung_klein"), s) == (U, U, U)
+    anders = _setze(_setze(GUT, "b" * 64, *Q, "preise_und_zeiten"), 20, *Q, "n_gueltig")
+    anders = _setze(anders, 20, *Q, "n_nach_schluss")       # W5 darf n_gueltig nur bei gleichen Zeiten vergleichen
+    assert da.paar_widerspruchsfrei(anders["pruefsummen"]["yahoo_meta"], GUT_S["pruefsummen"]["yahoo_meta"])
+
+
+def test_widerspruchsproben_weisen_kein_echtes_protokoll_ab():
+    """Gegenrichtung: Zufällige, auch stark gestörte Läufe des echten Messcodes erfüllen W1 bis W5 immer."""
+    import random
+    r = random.Random(16)
+    preise = (None, 0.0, -1.0, "5", 0.6945, 0.69, 12.715, 12.72, 232.515, 232.51, 100.0, 1e-9, np.nan)
+    zeiten = (NACH, NACH, NACH + 5, _ts(f"{R}T15:59:59"), MORGEN, None, "x")
+    schluss = (np.nan, 0.0, 0.69, 0.6945, 12.72, 232.52, 100.0, "5")
+    vorher, abgewiesen, gleiche = None, 0, 0
+    for i in range(150):
+        stoer = r.choice((0.0, 0.05, 0.5, 1.0))
+        def wert(auswahl, normal):
+            return r.choice(auswahl) if r.random() < stoer else normal
+        a = {t: (wert(preise, 100.0), wert(schluss, 100.0), wert(zeiten, NACH), r.random() < stoer / 3,
+                 wert(("2026-12-23", "2026-12-18"), R)) for t in TITEL}
+        if vorher and i % 3 == 0:                           # gleiche Preise und Zeiten, andere Kurszeilen
+            a = {t: (vorher[t][0], a[t][1], vorher[t][2], *a[t][3:]) for t in TITEL}
+        ausfall = {t for t in TITEL if r.random() < stoer / 5}
+        def laden(t):
+            if t in ausfall and not (vorher and i % 3 == 0):
+                raise RuntimeError("x")
+            p, c, z, doppel, tag = a[t]
+            return _antwort(p, c, z, doppel, tag)
+        erg = ds.lauf(TITEL, laden, fh_laden=lambda t: {"c": a[t][0], "t": a[t][2]})
+        erg.update(status="ok", abruf_utc={"beginn": SPAET, "ende": SPAET})
+        erg = json.loads(json.dumps(erg))
+        for q in da.QUELLEN:
+            abgewiesen += not da.nacht_gueltig(erg, q) or not da.spaet_gueltig(erg, q, R)
+            if i:
+                x, y = letzter["pruefsummen"][q], erg["pruefsummen"][q]
+                gleiche += x["preise_und_zeiten"] == y["preise_und_zeiten"]
+                abgewiesen += not da.paar_widerspruchsfrei(x, y)
+        vorher, letzter = a, erg
+    assert abgewiesen == 0 and gleiche > 30
+
+
 def test_feldvertrag_deckt_alle_gelesenen_felder():
     """Jedes Feld des Vertrags wird oben geprüft und vom echten Messcode geliefert."""
     assert {p[-1] for p, _ in PREIS_FELDER if len(p) == 3} == set(da.PREISE) == set(GUT["pruefsummen"]["yahoo_meta"])
@@ -263,13 +343,13 @@ def test_berichtsform_stoppsignal_und_beleg():
     def e(paare, quelle="yahoo_meta"):
         return da.auswerten(lauf(paare), lauf(paare, SPAET), R, quelle, v0=True)
     gut, grob, stopp = e([]), e([(0.6945, 0.69)]), e([(232.51, 232.52)])
-    assert (gut["nachgewiesen_0_01_pct_n"], gut["stoppsignal"], gut["zaehlt_als_beleg"]) == (21, False, True)
+    assert (gut["nachgewiesen_0_01_pct_n"], gut["stoppsignal"], gut["beleg_fuer_cent_gleichheit"]) == (21, False, True)
     assert (grob["nachgewiesen_0_01_pct_n"], grob["nicht_entscheidbar_n"]) == (20, 1)
     # Z2 positiv neben Z1 negativ: Das Stoppsignal steht eigens da, der Tag zählt nicht als Beleg (PB15-H1)
-    assert stopp["Z2_hoechstens_0_01_pct"] == P and stopp["stoppsignal"] and not stopp["zaehlt_als_beleg"]
-    assert not e([], "finnhub")["zaehlt_als_beleg"]                                 # Plan Ä3
+    assert stopp["Z2_hoechstens_0_01_pct"] == P and stopp["stoppsignal"] and not stopp["beleg_fuer_cent_gleichheit"]
+    assert not e([], "finnhub")["beleg_fuer_cent_gleichheit"]                                 # Plan Ä3
     unklar = da.auswerten(GUT, GUT_S, R, "yahoo_meta", v0=False)
-    assert not unklar["stoppsignal"] and not unklar["zaehlt_als_beleg"] and unklar["nachgewiesen_0_01_pct_n"] is None
+    assert not unklar["stoppsignal"] and not unklar["beleg_fuer_cent_gleichheit"] and unklar["nachgewiesen_0_01_pct_n"] is None
 
 
 def test_protokoll_lesen_und_aufruf(tmp_path, capsys):

@@ -13,7 +13,8 @@ Voraussetzungen:
   V3  alle Werte beider Seiten höchstens 0,004 % neben ihrem Cent-Wert
   V4  Preise und Zeiten beider Läufe gleich
   V5  beide Läufe: Schema 3, Status ok, alle Pflichtfelder vorhanden, gültig und widerspruchsfrei;
-      der spätere Lauf beginnt nach dem Nachtlauf
+      der spätere Lauf beginnt nach dem Nachtlauf. Widerspruchsfrei heißt: W1 bis W5 (siehe unten);
+      das deckt Fehler in den Protokollen auf, ist aber kein Schutz gegen absichtliche Fälschung
 """
 import json
 import re
@@ -26,7 +27,8 @@ QUELLEN = ("yahoo_meta", "finnhub")
 KEIN_BELEG = ("finnhub",)           # Plan Ä3: wird berichtet, zählt bis zur Klärung nicht als Beleg
 POSITIV, NEGATIV, UNEINDEUTIG = "positiv", "negativ", "uneindeutig"
 VERLETZT = ("bis_0_1_pct", "ueber_0_1_pct")
-VERGLEICHSZUSTAENDE = ("bis_0_01_pct", "nicht_entscheidbar", *VERLETZT, "nicht_gestartet", "keine_antwort",
+VERGLICHEN = ("bis_0_01_pct", "nicht_entscheidbar", *VERLETZT)
+VERGLEICHSZUSTAENDE = (*VERGLICHEN, "nicht_gestartet", "keine_antwort",
                        "keine_zeile", "zeile_ohne_schluss", "schluss_ungueltig", "doppelzeile", "kein_preis",
                        "zeit_unbekannt", "anderer_tag", "vor_schluss", "unvergleichbar")
 
@@ -87,8 +89,16 @@ def kopf_gueltig(p):
 
 def preise_gueltig(p, quelle):
     b = _hol(p, "pruefsummen", quelle)
-    # Widerspruchsprobe: Die beiden Cent-Summen unterscheiden sich genau dann, wenn es Halbcent-Preise gibt.
-    return _block(b, PREISE) and (b["preise_cent"] != b["preise_cent_ab"]) == (b["n_halbcent"] > 0)
+    # W1: Die beiden Cent-Summen unterscheiden sich genau dann, wenn es Halbcent-Preise gibt.
+    # W2: Ein Preis nach Handelsschluss ist ein gültiger Preis mit gültiger Zeit.
+    return (_block(b, PREISE) and (b["preise_cent"] != b["preise_cent_ab"]) == (b["n_halbcent"] > 0)
+            and b["n_nach_schluss"] <= b["n_gueltig"])
+
+
+def schluss_gueltig(s):
+    """W3: Eine Doppelzeile ist kein gültiger Schlusskurs, und nur gültige können auf Cent lauten."""
+    return (_block(s, SCHLUSS) and s["n_gueltig"] + s["n_doppelzeile"] <= N
+            and s["n_rundung_klein"] <= s["n_gueltig"])
 
 
 def nacht_gueltig(p, quelle):
@@ -107,8 +117,21 @@ def spaet_gueltig(p, quelle, r):
     if not (kopf_gueltig(p) and preise_gueltig(p, quelle)):
         return False
     s, v = p.get("pruefsummen_schlusskurse"), _hol(p, "vergleich_mit_schlusskurs", quelle)
-    return (isinstance(s, dict) and isinstance(v, dict) and (r not in s or _block(s[r], SCHLUSS))
-            and (r not in v or vergleich_gueltig(v[r])))
+    if not (isinstance(s, dict) and isinstance(v, dict) and (r not in s or schluss_gueltig(s[r]))
+            and (r not in v or vergleich_gueltig(v[r]))):
+        return False
+    # W4: Verglichen wird nur ein Preis nach Handelsschluss mit einem gültigen Schlusskurs ohne Doppelzeile.
+    n = sum(v.get(r, {}).get(k, 0) for k in VERGLICHEN)
+    return n <= p["pruefsummen"][quelle]["n_nach_schluss"] and (r not in s or n <= s[r]["n_gueltig"])
+
+
+def paar_widerspruchsfrei(a, b):
+    """W5: Gleiche Prüfsummen stehen für gleiche Werte; dann müssen auch die daraus gebildeten Angaben
+    gleich sein. n_nach_schluss gehört nicht dazu: Es hängt zusätzlich vom Datum der Kurszeile ab."""
+    gleich = lambda *felder: all(a[k] == b[k] for k in felder)
+    return ((a["preise_und_zeiten"] != b["preise_und_zeiten"] or gleich("preise", "n_gueltig"))
+            and (a["preise"] != b["preise"]
+                 or gleich("n_rundung_klein", "n_halbcent", "preise_cent", "preise_cent_ab")))
 
 
 # ── Regeln ────────────────────────────────────────────────────────────────────
@@ -117,6 +140,8 @@ def auswerten(nacht, spaet, r, quelle, v0=False):
     if not _tag(r):
         raise ValueError("R ist kein Datum der Form JJJJ-MM-TT")
     v5_n, v5_s = nacht_gueltig(nacht, quelle), spaet_gueltig(spaet, quelle, r)
+    if v5_n and v5_s and not paar_widerspruchsfrei(nacht["pruefsummen"][quelle], spaet["pruefsummen"][quelle]):
+        v5_n = v5_s = False         # welche Seite falsch ist, bleibt offen: auch D ohne Ergebnis
     reihenfolge = v5_n and v5_s and nacht["abruf_utc"]["beginn"] < spaet["abruf_utc"]["beginn"]
     pn = nacht["pruefsummen"][quelle] if v5_n else None
     ps = spaet["pruefsummen"][quelle] if v5_s else None
@@ -149,7 +174,7 @@ def auswerten(nacht, spaet, r, quelle, v0=False):
     n += [vgl.get("bis_0_01_pct", 0)] if v4 and v2 else []
     return {"Z1_auf_cent_gleich": z1, "Z2_hoechstens_0_01_pct": z2, "D_spaeterer_direktvergleich": d,
             "nachgewiesen_0_01_pct_n": max(n) if n else None, "nicht_entscheidbar_n": vgl.get("nicht_entscheidbar", 0),
-            "stoppsignal": z1 == NEGATIV, "zaehlt_als_beleg": quelle not in KEIN_BELEG and z1 == POSITIV,
+            "stoppsignal": z1 == NEGATIV, "beleg_fuer_cent_gleichheit": quelle not in KEIN_BELEG and z1 == POSITIV,
             "voraussetzungen": {"V0": bool(v0), "V1": v1, "V2": v2, "V3": v3, "V4": v4, "V5": v5}}
 
 
