@@ -31,6 +31,12 @@ Erweiterung C1c (Auftrag Axel 25.12.2026, 05:15; reiner Mess- und Validierungssc
     daraus nur, wenn "n_rundung_klein" auf beiden Seiten alle Titel umfasst (PB12-2). Ungleichheit
     sagt nicht, wie viele Titel abweichen. Ein Tag mit Doppelzeile zählt nicht als gültig (PB12-4);
   - "zeiten": Abrufbeginn und -ende, früheste und späteste Preiszeit je Quelle.
+Erweiterung Fassung 4 des Auswertungsplans (Auftrag Axel 02.01.2027; reiner Messschritt, keine Freigabe
+  von C2), Schema d26_schatten/3; ausgewertet wird mit tools/d26_auswertung.py:
+  - Cent-Rundung dezimal statt binär; je Quelle zwei Summen "preise_cent" (halbe Cent aufgerundet) und
+    "preise_cent_ab" (abgerundet), dazu "n_halbcent";
+  - Vergleichszustand "nicht_entscheidbar": mehr als 0,01 %, aber höchstens ein halber Cent neben einem
+    auf Cent lautenden Schlusskurs. Ob Rundung oder anderer Preis, ist daran nicht erkennbar.
   Grenzen aus yfinance 1.5.2: fehlendes Volumen wird zu 0 (scrapers/history.py, fillna(0)), daher
   "null_oder_fehlt"; liefert Yahoo zwei Zeilen für denselben Tag, behält yfinance nur die letzte
   (utils.fix_Yahoo_returning_live_separate, Kennzeichen "lastTrade" in den Metadaten). Diese kann vom
@@ -72,6 +78,7 @@ import os
 import sys
 import time
 from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+from decimal import Context as _Ctx, Decimal as _D, ROUND_HALF_DOWN, ROUND_HALF_UP
 
 try:
     from zoneinfo import ZoneInfo as _ZI
@@ -79,6 +86,7 @@ try:
 except Exception:  # pragma: no cover
     _NY = None
 
+SCHEMA = "d26_schatten/3"
 STICHPROBE_N = 20
 REFERENZ = "SPY"            # Ausgabe nur als "Referenzsymbol"
 GESAMTGRENZE_S = 120.0
@@ -260,7 +268,7 @@ PREISFELDER = ("Open", "High", "Low", "Close", "Adj Close")
 FELDZUSTAND = ("gueltig", "fehlt", "ungueltig", "spalte_fehlt")
 VOLUMENZUSTAND = ("positiv", "null_oder_fehlt", "ungueltig", "spalte_fehlt")
 # Vergleich mit dem Schlusskurs: genau ein Ergebnis je Titel und Quelle.
-VERGLICHEN = ("bis_0_01_pct", "bis_0_1_pct", "ueber_0_1_pct")
+VERGLICHEN = ("bis_0_01_pct", "nicht_entscheidbar", "bis_0_1_pct", "ueber_0_1_pct")
 NICHT_VERGLICHEN = ("nicht_gestartet", "keine_antwort", "keine_zeile", "zeile_ohne_schluss",
                     "schluss_ungueltig", "doppelzeile", "kein_preis", "zeit_unbekannt",
                     "anderer_tag", "vor_schluss")
@@ -344,22 +352,55 @@ def schlusskurs_vergleich(df, meta_yahoo, preis, zeit):
         return "kein_preis"
     if zk != "nach_schluss":
         return "zeit_unbekannt" if zk == "unbekannt" else zk
-    # PB12-1: allein die relative Abweichung entscheidet; Centgleichheit wird nur zusätzlich gezählt.
-    return abweichung_klasse(preis, df.iloc[-1]["Close"])
+    # PB12-1: allein die relative Abweichung belegt Genauigkeit; Centgleichheit wird nur zusätzlich gezählt.
+    schluss = df.iloc[-1]["Close"]
+    klasse = abweichung_klasse(preis, schluss)
+    if klasse != "bis_0_01_pct" and halber_cent(preis, schluss):
+        return "nicht_entscheidbar"
+    return klasse
 
 
-def auf_cent(x):
-    return f"{float(x):.2f}" if _gueltig(x) else None
+# Genügt für jede endliche Gleitkommazahl (höchstens 309 Stellen vor dem Komma), sonst bräche quantize ab.
+_DEZ = _Ctx(prec=400)
+_CENT, _HALB = _D("0.01"), _D("0.005")
+
+
+def _dez(x):
+    """Kürzeste Dezimaldarstellung, z. B. 232.515 statt des binären Werts 232.51499…"""
+    return _D(repr(float(x)))
+
+
+def _cent(x, regel=ROUND_HALF_UP):
+    return _dez(x).quantize(_CENT, rounding=regel, context=_DEZ)
+
+
+def auf_cent(x, regel=ROUND_HALF_UP):
+    return str(_cent(x, regel)) if _gueltig(x) else None
+
+
+def ist_halbcent(x):
+    return _gueltig(x) and auf_cent(x, ROUND_HALF_UP) != auf_cent(x, ROUND_HALF_DOWN)
+
+
+def halber_cent(preis, schluss):
+    """Schlusskurs lautet auf Cent und der Preis liegt höchstens 0,005 daneben."""
+    return rundung_klein(schluss) and _gueltig(preis) and abs(_dez(preis) - _cent(schluss)) <= _HALB
+
+
+def cent_gleich(preis, schluss):
+    """Gleich, wenn eine der beiden Rundungsrichtungen für halbe Cent passt."""
+    c = auf_cent(schluss)
+    return c is not None and c in (auf_cent(preis, ROUND_HALF_UP), auf_cent(preis, ROUND_HALF_DOWN))
 
 
 def _summe(liste):
     return hashlib.sha256(json.dumps(liste, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def summe_cent(paare):
+def summe_cent(paare, regel=ROUND_HALF_UP):
     """SHA-256 über [(Titel, Preis auf Cent oder None)] der gesamten Stichprobe. Eine Funktion für
     Preise und Schlusskurse, damit beide Summen vergleichbar sind."""
-    return _summe([[s, auf_cent(p)] for s, p in paare])
+    return _summe([[s, auf_cent(p, regel)] for s, p in paare])
 
 
 # PB12-2: Eine gleiche Cent-Prüfsumme sagt für sich nur "auf Cent gleich". Liegt jeder der beiden Werte
@@ -369,8 +410,10 @@ RUNDUNG_KLEIN = 0.00004
 
 
 def rundung_klein(x):
-    c = auf_cent(x)
-    return c is not None and float(c) > 0 and abs(float(x) - float(c)) <= RUNDUNG_KLEIN * float(c)
+    if not _gueltig(x):
+        return False
+    c = _cent(x)
+    return c > 0 and abs(_dez(x) - c) <= _D(repr(RUNDUNG_KLEIN)) * c
 
 
 DOPPELZEILE = "doppelzeile"          # Platzhalter statt Kurs; _gueltig() ist dafür False
@@ -420,7 +463,9 @@ def pruefsummen(werte):
             "n_nach_schluss": sum(1 for _, p, _t, zk in werte if _gueltig(p) and zk == "nach_schluss"),
             "n_rundung_klein": sum(1 for _, p, _t, _z in werte if rundung_klein(p)),
             "preise": _summe([[s, zahl(p)] for s, p, _t, _z in werte]),
+            "n_halbcent": sum(1 for _, p, _t, _z in werte if ist_halbcent(p)),
             "preise_cent": summe_cent([(s, p) for s, p, _t, _z in werte]),
+            "preise_cent_ab": summe_cent([(s, p) for s, p, _t, _z in werte], ROUND_HALF_DOWN),
             "preise_und_zeiten": _summe([[s, zahl(p), sek(t)] for s, p, t, _z in werte])}
 
 
@@ -483,7 +528,7 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
         je_tag = vergleich[quelle].setdefault(datum or "ohne_datum", {})
         je_tag[zustand] = je_tag.get(zustand, 0) + 1
         if zustand in VERGLICHEN:
-            gleich = auf_cent(preis) == auf_cent(df.iloc[-1]["Close"])
+            gleich = cent_gleich(preis, df.iloc[-1]["Close"])
             cent[quelle]["ja" if gleich else "nein"] += 1
 
     for t in tickers:
@@ -574,7 +619,7 @@ def lauf(tickers, laden, uhr=time.monotonic, grenze_s=GESAMTGRENZE_S, fh_laden=N
                    "vergleich_yahoo_meta": vy, "vergleich_finnhub": vf}
     quellen = ("yahoo_meta", "finnhub") if fh_laden is not None else ("yahoo_meta",)
     return {
-        "schema": "d26_schatten/2",
+        "schema": SCHEMA,
         "stichprobe_n": len([t for t in tickers if t != REFERENZ]),
         "gesamt_n": len(tickers),
         "kategorien": zaehl,
@@ -672,7 +717,7 @@ def main():
         erg["fenster"] = {"start": start_s, "end": end_s}
         print("[D26-SCHATTEN] " + json.dumps(erg, ensure_ascii=False, sort_keys=True))
     except Exception as e:  # nie den Job scheitern lassen (PB05-H2: Status maschinenlesbar)
-        print("[D26-SCHATTEN] " + json.dumps({"schema": "d26_schatten/1", "status": "abbruch",
+        print("[D26-SCHATTEN] " + json.dumps({"schema": SCHEMA, "status": "abbruch",
                                               "fehlerart": type(e).__name__}))
     return 0
 

@@ -759,7 +759,7 @@ def test_main_c1c_abrufzeit_und_felder(monkeypatch, capfd):
     monkeypatch.setattr(ds, "yf_laden", lambda y, t, s, e: (_zeile(), _m(100.0)))
     assert ds.main() == 0
     erg = json.loads("".join(capfd.readouterr()).strip().split("[D26-SCHATTEN] ", 1)[1])
-    assert erg["schema"] == "d26_schatten/2" and erg["status"] == "ok"
+    assert erg["schema"] == "d26_schatten/3" and erg["status"] == "ok"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", erg["abruf_utc"]["beginn"])
     assert erg["abruf_utc"]["beginn"] <= erg["abruf_utc"]["ende"]
 
@@ -798,10 +798,11 @@ def test_schlusskurse_tage_und_strukturfehler():
 # ── Prüfbericht 12 ────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("schluss,preis,soll,cent", [
-    (12.34, 12.344, "bis_0_1_pct", True),            # Gegenbeispiel PB12-1: 0,0324 %, gleicher Cent-Wert
-    (1.00, 1.004, "ueber_0_1_pct", True),            # 0,4 %, gleicher Cent-Wert
+    # Plan Fassung 4, Ä2: bis zu einem halben Cent neben einem Cent-Schlusskurs nicht entscheidbar
+    (12.34, 12.344, "nicht_entscheidbar", True),     # Gegenbeispiel PB12-1: 0,0324 %, gleicher Cent-Wert
+    (1.00, 1.004, "nicht_entscheidbar", True),       # 0,4 %, gleicher Cent-Wert
     (12.34, 12.34, "bis_0_01_pct", True), (12.34, 12.3412, "bis_0_01_pct", True),
-    (12.34, 12.3413, "bis_0_1_pct", True),           # knapp über 0,01 %
+    (12.34, 12.3413, "nicht_entscheidbar", True),    # knapp über 0,01 %
     (50.00, 50.0049, "bis_0_01_pct", True), (50.00, 50.0051, "bis_0_1_pct", False),   # um 0,005 absolut
     (700.00, 700.06, "bis_0_01_pct", False), (700.00, 700.08, "bis_0_1_pct", False),  # hoher Kurs
 ])
@@ -875,3 +876,52 @@ def test_pb12_4_doppelzeile_ist_keine_referenz_in_der_pruefsumme():
     assert (b["2026-12-22"]["n_gueltig"], b["2026-12-22"]["n_doppelzeile"]) == (1, 1)
     assert a["2026-12-21"] == b["2026-12-21"]                    # frühere Tage bleiben Referenz
     assert mit["schlusskursreferenz"]["doppelzeile"] == 1
+
+
+# ── Auswertungsplan C1c, Fassung 4: dezimale Rundung (Ä1) und "nicht entscheidbar" (Ä2) ───────────────
+
+def test_f4_halbcent_dezimal_und_gegenprobe_binaer():
+    """232,515 ist binär knapp kleiner: Die frühere Rundung ergab 232.51, der Schlusskurs lautete 232.52."""
+    assert f"{232.515:.2f}" == "232.51"                                   # Gegenprobe: alter Messcode
+    assert (ds.auf_cent(232.515), ds.auf_cent(232.515, ds.ROUND_HALF_DOWN)) == ("232.52", "232.51")
+    halbe = [k / 1000 for k in range(1005, 10000, 10)]
+    assert all(ds.ist_halbcent(x) for x in halbe)
+    assert sum(f"{x:.2f}" == ds.auf_cent(x) for x in halbe) == len(halbe) // 2 == 450
+    assert not any(ds.ist_halbcent(x) for x in (232.51, 0.6945, 12.3449, None, np.nan, 0, "1.005"))
+
+
+def test_f4_auf_cent_sonst_wie_bisher_und_ohne_absturz():
+    import random
+    r = random.Random(4)
+    for _ in range(20000):
+        x = round(10 ** r.uniform(-2, 4), 4)
+        if not ds.ist_halbcent(x):
+            assert ds.auf_cent(x) == f"{x:.2f}"
+    assert ds.auf_cent(1.7e308).endswith(".00") and ds.auf_cent(5e-324) == "0.00"
+    assert not ds.rundung_klein(5e-324)
+
+
+@pytest.mark.parametrize("schluss,preis,soll", [
+    (232.52000427246094, 232.515, "bis_0_01_pct"), (0.6899999976158142, 0.6945, "nicht_entscheidbar"),
+    (12.72, 12.715, "nicht_entscheidbar"), (0.70, 0.6945, "ueber_0_1_pct"),          # 0,0055 daneben
+    (0.69, 0.6950, "nicht_entscheidbar"), (0.69, 0.6951, "ueber_0_1_pct"),           # Grenze 0,005
+    (0.6945, 0.694, "bis_0_1_pct"),                                                 # Schlusskurs nicht auf Cent
+])
+def test_f4_halber_cent(schluss, preis, soll):
+    df = _zeile(Close=schluss, Adj_Close=schluss)
+    assert ds.schlusskurs_vergleich(df, _m(preis), preis, NACH) == soll
+
+
+def test_f4_zwei_cent_summen():
+    a = ds.pruefsummen([("SPY", 232.515, NACH, "nach_schluss"), ("A", 1.0, NACH, "nach_schluss")])
+    b = ds.pruefsummen([("SPY", 232.51, NACH, "nach_schluss"), ("A", 1.0, NACH, "nach_schluss")])
+    assert a["n_halbcent"] == 1 and a["preise_cent"] != a["preise_cent_ab"] == b["preise_cent"]
+    assert b["n_halbcent"] == 0 and b["preise_cent"] == b["preise_cent_ab"]
+
+
+def test_f4_abbruch_nennt_das_schema(monkeypatch, capfd):
+    monkeypatch.setenv("D26_SCHATTEN", "true")
+    monkeypatch.setattr(ds, "_us_tickers", lambda: 1 / 0)
+    assert ds.main() == 0
+    erg = json.loads("".join(capfd.readouterr()).strip().split("[D26-SCHATTEN] ", 1)[1])
+    assert erg == {"schema": ds.SCHEMA, "status": "abbruch", "fehlerart": "ZeroDivisionError"}

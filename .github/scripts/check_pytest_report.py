@@ -25,6 +25,8 @@ REQUIRED_FILES = (  # feste Soll-Liste (REVIEW-04); neue Pflicht-Testdateien hie
     "test_briefing_schritt2.py",
     "test_briefing_schritt3s.py",
     "test_cot_data_quality.py",
+    "test_d26_auswertung.py",
+    "test_d26_schatten.py",
     "test_data_integrity.py",
     "test_dce_layer.py",
     "test_dce_public.py",
